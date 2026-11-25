@@ -880,11 +880,14 @@ try{var s=localStorage.getItem("pkh-color-scheme");if(s==="light"||s==="dark")do
         <div class="field">
           <div class="field-head">
             <label for="playerokCookies">PlayerOK Cookies</label>
-            <span class="pill" id="cookie-status-pill">${cfg.playerok.api.cookies ? 'Текущие cookies заданы' : 'Не заданы'}</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-ghost btn-sm" id="paste-cookies-btn">Вставить из буфера (авторазбор)</button>
+              <span class="pill" id="cookie-status-pill">${cfg.playerok.api.cookies ? 'Текущие cookies заданы' : 'Не заданы'}</span>
+            </div>
           </div>
-          <span id="cookies-hint" class="hint">Оставьте пустым для режима <code>--dry-run</code> или чтобы сохранить текущие cookies.</span>
-          <textarea id="playerokCookies" name="playerokCookies" rows="3" aria-describedby="cookies-hint" data-error="cookies-error" placeholder="token=...; cf_clearance=...; __ddg1_=..."></textarea>
-          <div id="cookies-error" class="error-msg">Строка cookies должна содержать пары key=value.</div>
+          <span id="cookies-hint" class="hint">Принимает <strong>Cookie-Editor → Export → Header String / JSON</strong>, заголовок <code>Cookie:</code> из DevTools или <code>Copy as cURL</code> (автоматически заполнит и User-Agent). Оставьте пустым для <code>--dry-run</code>.</span>
+          <textarea id="playerokCookies" name="playerokCookies" rows="3" aria-describedby="cookies-hint" data-error="cookies-error" placeholder="Cookie-Editor (Header String / JSON), Cookie: ... или Copy as cURL"></textarea>
+          <div id="cookies-error" class="error-msg">Вставьте Header String / JSON из Cookie-Editor, заголовок Cookie или cURL.</div>
         </div>
 
         <div class="row-2">
@@ -919,52 +922,49 @@ try{var s=localStorage.getItem("pkh-color-scheme");if(s==="light"||s==="dark")do
           </div>
           <div class="accordion">
             <details open>
-              <summary>Какие именно cookies нужны для работы</summary>
+              <summary>Способ 1 (самый быстрый, 2 клика): расширение Cookie-Editor → Export → Header String / JSON</summary>
               <div class="accordion-body">
-                Нужна полная строка заголовка <strong>Cookie</strong> из авторизованной сессии на <code>playerok.com</code>. Ключевые поля:
+                <ol>
+                  <li>Откройте <strong>playerok.com</strong> в браузере (вы должны быть авторизованы в аккаунте продавца).</li>
+                  <li>Откройте расширение <strong>Cookie-Editor</strong> → нажмите <strong>Export</strong> → выберите <strong>Header String</strong> (или <strong>JSON</strong> — оба формата поддерживаются автоматически и включают <code>HttpOnly</code> cookie <code>token</code>).</li>
+                  <li>Вернитесь сюда и нажмите <strong>«Вставить из буфера (авторазбор)»</strong> — поле очистится и заполнится в нужном формате.</li>
+                  <li>Нажмите <strong>«Взять из этого браузера»</strong> рядом с полем <code>User-Agent</code>.</li>
+                </ol>
                 <div class="cookie-tags">
                   <span class="cookie-tag is-req">token (обязательно · HttpOnly)</span>
                   <span class="cookie-tag">cf_clearance</span>
                   <span class="cookie-tag">__ddg1_ / __ddg5_</span>
-                  <span class="cookie-tag">User-Agent (заголовок)</span>
+                  <span class="cookie-tag">User-Agent</span>
                 </div>
-                <strong>Важно:</strong> cookie <code>token</code> помечена как <code>HttpOnly</code>, поэтому обычный <code>document.cookie</code> в консоли её <strong>не видит</strong>. Берите строку именно из вкладки <strong>Network</strong>!
               </div>
             </details>
 
             <details>
-              <summary>Способ 1 (надёжный): Chrome / Edge / Brave / Arc — DevTools → Network</summary>
+              <summary>Способ 2 (без расширений): Chrome / Edge / Brave / Arc — DevTools → Network (или Copy as cURL)</summary>
               <div class="accordion-body">
                 <ol>
-                  <li>Откройте <strong>playerok.com</strong> и убедитесь, что вы вошли в свой аккаунт продавца.</li>
-                  <li>Нажмите <strong>F12</strong> (на Mac: <strong>⌘ + ⌥ + I</strong>) и перейдите во вкладку <strong>Network (Сеть)</strong>.</li>
-                  <li>В поле фильтра введите <code>graphql</code> и обновите страницу (<strong>F5 / ⌘ + R</strong>).</li>
-                  <li>Кликните по любому запросу <code>graphql</code> → вкладка <strong>Headers</strong> → блок <strong>Request Headers</strong>.</li>
-                  <li>Скопируйте значение поля <code>cookie:</code> целиком и вставьте в поле выше.</li>
-                  <li>Нажмите кнопку <strong>«Взять из этого браузера»</strong> рядом с полем <code>User-Agent</code> (если копировали в этом же браузере).</li>
+                  <li>Откройте <strong>playerok.com</strong>, нажмите <strong>F12</strong> (на Mac: <strong>⌘ + ⌥ + I</strong>) и выберите вкладку <strong>Network (Сеть)</strong>.</li>
+                  <li>В фильтре введите <code>graphql</code> и обновите страницу (<strong>F5 / ⌘ + R</strong>).</li>
+                  <li><strong>Самый удобный вариант:</strong> правый клик по запросу <code>graphql</code> → <strong>Copy → Copy as cURL</strong> → нажмите здесь <strong>«Вставить из буфера»</strong> (мастер сам вытащит и <code>Cookies</code>, и <code>User-Agent</code>).</li>
+                  <li>Либо откройте вкладку <strong>Headers → Request Headers</strong> и скопируйте целиком строку <code>cookie:</code>.</li>
                 </ol>
               </div>
             </details>
 
             <details>
-              <summary>Способ 2: Быстрая проверка не-HttpOnly cookies через консоль</summary>
+              <summary>Почему браузер не может «сам забрать» cookies с playerok.com одной кнопкой</summary>
               <div class="accordion-body">
-                Если вам нужно быстро скопировать обычные cookies текущей вкладки (для диагностики), выполните в консоли DevTools:
-                <div class="code-snippet">
-                  <code>copy(document.cookie)</code>
-                  <button type="button" class="btn btn-secondary btn-sm" data-copy="copy(document.cookie)">Копировать</button>
-                </div>
-                Помните: для полноценной авторизации на PlayerOK обязательно нужен полный заголовок <code>cookie</code> из Network (включая <code>token</code>).
+                Страница мастера открыта на <code>http://127.0.0.1</code> — браузер по политике безопасности (<strong>Same-Origin Policy</strong>) и флагу <code>HttpOnly</code> на cookie <code>token</code> физически запрещает любому сайту читать cookies другого домена (<code>playerok.com</code>). Поэтому самый быстрый безопасный способ — <strong>Cookie-Editor → Export → Header String</strong> + кнопка <strong>«Вставить из буфера»</strong> выше.
               </div>
             </details>
 
             <details>
-              <summary>Если проверка показала Cloudflare / DDoS-Guard или 401</summary>
+              <summary>Почему появляется Cloudflare / DDoS-Guard или 401</summary>
               <div class="accordion-body">
                 <ol>
-                  <li><strong>401 / UNAUTHENTICATED:</strong> отсутствует <code>token</code> либо сессия устарела — перезайдите на сайт и скопируйте свежий заголовок <code>cookie</code>.</li>
-                  <li><strong>Cloudflare / DDoS-Guard:</strong> <code>cf_clearance</code> привязан к IP-адресу и <code>User-Agent</code>. Обновите страницу <code>playerok.com</code>, дождитесь прогрузки и скопируйте cookies заново; на VPS используйте прокси с того же IP.</li>
-                  <li><strong>Тест без аккаунта:</strong> можно оставить поле пустым и запустить бота в <code>pkh start --dry-run --web</code> — всё меню и Web Admin Panel будут работать на демо-данных.</li>
+                  <li><strong>Cloudflare / DDoS-Guard (Bot Check):</strong> возникает не обязательно из-за плохих cookies — PlayerOK проверяет TLS-отпечаток, IP и <code>User-Agent</code>, поэтому стандартный Node.js HTTP-клиент (<code>fetch</code>/<code>undici</code>) в <code>v2</code> может получать страницу проверки даже со свежими cookies из Cookie-Editor.</li>
+                  <li><strong>401 / UNAUTHENTICATED:</strong> отсутствует <code>HttpOnly</code> cookie <code>token</code> (например, скопировано через <code>document.cookie</code>) либо сессия устарела — переэкспортируйте через <strong>Cookie-Editor → Header String</strong>.</li>
+                  <li><strong>Локальный тест без PlayerOK:</strong> оставьте cookies пустыми и запустите <code>pkh start --dry-run --web</code> — Web Admin Panel и автоматизации будут работать на демо-данных.</li>
                 </ol>
               </div>
             </details>
@@ -1330,10 +1330,100 @@ try{var s=localStorage.getItem("pkh-color-scheme");if(s==="light"||s==="dark")do
     animateEl(el, { opacity: [0, 1], y: [6, 0] }, { duration: 0.24 });
   }
 
-  // Live PlayerOK cookies test button
+  // Live PlayerOK cookies test button + smart clipboard parser (Cookie-Editor Header String / JSON / cURL)
   const testCookiesBtn = document.getElementById('test-cookies-btn');
+  const pasteCookiesBtn = document.getElementById('paste-cookies-btn');
+  const cookiesTextarea = document.getElementById('playerokCookies');
+  const uaInput = document.getElementById('playerokUserAgent');
   const cookieResultEl = document.getElementById('cookie-test-result');
   const cookiePill = document.getElementById('cookie-status-pill');
+
+  function parseClientCookieInput(rawText) {
+    const raw = String(rawText || '').trim();
+    if (!raw) return null;
+    if (raw.startsWith('[') && raw.endsWith(']')) {
+      try {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          const pairs = [];
+          for (const item of arr) {
+            if (item && typeof item.name === 'string' && item.name.trim() && typeof item.value === 'string') {
+              pairs.push(item.name.trim() + '=' + item.value.trim());
+            }
+          }
+          if (pairs.length) return { cookies: pairs.join('; '), count: pairs.length, label: 'Cookie-Editor JSON' };
+        }
+      } catch {}
+    }
+    if (/^curl(?:\\.exe)?\\s+/i.test(raw)) {
+      const cMatch = raw.match(/(?:^|\\s)(?:-b|--cookie)\\s+('(?:[^'\\\\]|\\\\.)*'|"(?:[^"\\\\]|\\\\.)*")/i)
+        || raw.match(/(?:^|\\s)(?:-H|--header)\\s+(['"])\\s*cookie\\s*:\\s*([^'"]+)\\1/i);
+      const uMatch = raw.match(/(?:^|\\s)(?:-H|--header)\\s+(['"])\\s*user-agent\\s*:\\s*([^'"]+)\\1/i)
+        || raw.match(/(?:^|\\s)(?:-A|--user-agent)\\s+('(?:[^'\\\\]|\\\\.)*'|"(?:[^"\\\\]|\\\\.)*")/i);
+      const unq = (s) => (s || '').trim().replace(/^['"]|['"]$/g, '');
+      const cStr = cMatch ? (cMatch[2] || unq(cMatch[1])).trim() : '';
+      const uaStr = uMatch ? (uMatch[2] || unq(uMatch[1])).trim() : '';
+      if (cStr && cStr.includes('=')) {
+        const count = cStr.split(';').filter((p) => p.includes('=')).length;
+        return { cookies: cStr, userAgent: uaStr || undefined, count, label: 'cURL' };
+      }
+    }
+    const stripped = raw.replace(/^cookie\\s*:\\s*/i, '').trim();
+    if (stripped.includes('=')) {
+      const parts = stripped.split(';').map((p) => p.trim()).filter(Boolean);
+      if (parts.length && parts.every((p) => p.indexOf('=') > 0)) {
+        return { cookies: parts.join('; '), count: parts.length, label: 'Header String' };
+      }
+    }
+    return null;
+  }
+
+  function applyNormalizedCookiePaste(rawText) {
+    const parsed = parseClientCookieInput(rawText);
+    if (!parsed) return false;
+    cookiesTextarea.value = parsed.cookies;
+    if (parsed.userAgent && uaInput) {
+      uaInput.value = parsed.userAgent;
+    }
+    cookiePill.textContent = parsed.label + ' · ' + parsed.count + ' cookies' + (parsed.userAgent ? ' + UA' : '');
+    return true;
+  }
+
+  pasteCookiesBtn?.addEventListener('click', async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (!clip || !clip.trim()) {
+        renderBanner(cookieResultEl, 'warn', 'Буфер обмена пуст', 'Скопируйте cookies через Cookie-Editor → Export → Header String (или JSON) либо Copy as cURL и нажмите снова.');
+        return;
+      }
+      if (applyNormalizedCookiePaste(clip)) {
+        const hasTok = /(?:^|;\\s*)token=/i.test(cookiesTextarea.value);
+        renderBanner(
+          cookieResultEl,
+          hasTok ? 'ok' : 'warn',
+          'Cookies вставлены и распознаны',
+          hasTok
+            ? 'Обнаружен HttpOnly-ключ token. Теперь нажмите «Проверить cookies прямо сейчас».'
+            : 'Ключ «token» не найден в строке — убедитесь, что вы экспортировали cookies именно на вкладке playerok.com через Cookie-Editor или DevTools Network.',
+        );
+      } else {
+        cookiesTextarea.value = clip.trim();
+        renderBanner(cookieResultEl, 'warn', 'Не удалось автоматически распознать формат буфера', 'Убедитесь, что в буфере Header String / JSON из Cookie-Editor или Copy as cURL.');
+      }
+    } catch {
+      renderBanner(cookieResultEl, 'warn', 'Браузер не дал доступ к буферу обмена', 'Вставьте cookies вручную через Ctrl+V / ⌘+V прямо в текстовое поле — авторазбор сработает автоматически.');
+      cookiesTextarea?.focus();
+    }
+  });
+
+  cookiesTextarea?.addEventListener('paste', (e) => {
+    const text = e.clipboardData?.getData('text') || '';
+    if (text && (text.trim().startsWith('[') || /^curl/i.test(text.trim()) || /^cookie\\s*:/i.test(text.trim()))) {
+      if (applyNormalizedCookiePaste(text)) {
+        e.preventDefault();
+      }
+    }
+  });
 
   testCookiesBtn?.addEventListener('click', async () => {
     const cookies = document.getElementById('playerokCookies').value.trim();

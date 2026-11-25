@@ -1,4 +1,11 @@
-import { isCookiesValid, isProxyValid, isTgTokenValid, normalizeCustomApiUrl, parseCookieString } from '@pkh/core';
+import {
+  isCookiesValid,
+  isProxyValid,
+  isTgTokenValid,
+  normalizeCookieInput,
+  normalizeCustomApiUrl,
+  parseCookieString,
+} from '@pkh/core';
 import {
   BotCheckDetectedError,
   GraphQLPlayerokTransport,
@@ -68,7 +75,9 @@ export class SetupConnectionTester {
     timeoutMs?: number;
   }): Promise<CookieTestResult> {
     const started = performance.now();
-    const rawCookies = params.cookies.trim();
+    const normalized = normalizeCookieInput(params.cookies);
+    const rawCookies = normalized.cookies;
+    const effectiveUserAgent = params.userAgent?.trim() || normalized.userAgent;
     const cookieSummary = inspectCookieString(rawCookies);
 
     if (!rawCookies || !isCookiesValid(rawCookies)) {
@@ -77,7 +86,7 @@ export class SetupConnectionTester {
         status: 'invalid',
         latencyMs: Math.round(performance.now() - started),
         message: 'Строка cookies пуста или имеет неверный формат',
-        hint: 'Ожидается строка вида «token=...; cf_clearance=...» из заголовка Cookie браузера.',
+        hint: 'Поддерживаются: Cookie-Editor (Export → Header String или JSON), заголовок Cookie из DevTools Network и Copy as cURL.',
         cookieSummary,
       };
     }
@@ -96,7 +105,7 @@ export class SetupConnectionTester {
     const transport = new GraphQLPlayerokTransport({
       cookies: rawCookies,
       proxy: params.proxy?.trim() || undefined,
-      userAgent: params.userAgent?.trim() || undefined,
+      userAgent: effectiveUserAgent || undefined,
       timeoutMs: params.timeoutMs ?? 12_000,
     });
 
@@ -126,7 +135,7 @@ export class SetupConnectionTester {
           latencyMs,
           message: 'PlayerOK вернул антибот-проверку (Cloudflare / DDoS-Guard)',
           hint:
-            'Обновите страницу playerok.com в браузере, скопируйте свежий заголовок Cookie (включая cf_clearance / __ddg*) и укажите точно такой же User-Agent. При запуске на сервере используйте прокси с того же IP, с которого получены cookies.',
+            'Формат ваших cookies распознан, но Cloudflare / DDoS-Guard ограничил стандартный Node.js HTTP-запрос (даже со свежими cookies из Cookie-Editor). Проверьте совпадение IP и User-Agent; для локальной проверки панели без запросов к PlayerOK используйте pkh start --dry-run.',
           cookieSummary,
         };
       }

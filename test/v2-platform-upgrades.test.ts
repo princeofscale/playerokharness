@@ -10,6 +10,7 @@ import {
   ConfigWatcher,
   Context,
   LogSinkService,
+  normalizeCookieInput,
   parseSha256Sums,
   PluginManagerService,
   SchedulerService,
@@ -285,7 +286,28 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
   it('supports Web Setup Studio with motion.dev, cookie tester endpoints, and optional Telegram mode', async () => {
     const dir = makeTempDir();
 
-    // Unit-level cookie inspector & validation
+    // Unit-level cookie inspector, Cookie-Editor formats & cURL extraction
+    const headerNorm = normalizeCookieInput('Cookie: token=abc123; empty_flag=; cf_clearance=xyz; __ddg1_=def');
+    expect(headerNorm.format).toBe('header-string');
+    expect(headerNorm.pairs.token).toBe('abc123');
+    expect(headerNorm.pairs.cf_clearance).toBe('xyz');
+
+    const jsonNorm = normalizeCookieInput(
+      JSON.stringify([
+        { name: 'token', value: 'tok_json_1', httpOnly: true },
+        { name: 'cf_clearance', value: 'cf_json_1' },
+      ]),
+    );
+    expect(jsonNorm.format).toBe('cookie-editor-json');
+    expect(jsonNorm.cookies).toBe('token=tok_json_1; cf_clearance=cf_json_1');
+
+    const curlNorm = normalizeCookieInput(
+      `curl 'https://playerok.com/graphql' -H 'user-agent: Mozilla/5.0 TestChrome' -b 'token=curl_tok; __ddg5_=curl_ddg'`,
+    );
+    expect(curlNorm.format).toBe('curl');
+    expect(curlNorm.cookies).toBe('token=curl_tok; __ddg5_=curl_ddg');
+    expect(curlNorm.userAgent).toBe('Mozilla/5.0 TestChrome');
+
     const summary = inspectCookieString('token=abc123; cf_clearance=xyz; __ddg1_=def; theme=dark');
     expect(summary.hasToken).toBe(true);
     expect(summary.hasCfClearance).toBe(true);
@@ -349,7 +371,7 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
       expect(testTgJson.ok).toBe(false);
       expect(testTgJson.message.length).toBeGreaterThan(0);
 
-      // Save Web-only control mode (Telegram disabled) + SQLite
+      // Save Web-only control mode (Telegram disabled) + SQLite + Cookie-Editor JSON auto-normalization
       const saveResp = await fetch(`${baseUrl}/api/save`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -359,7 +381,10 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
             profile: 'default',
             preset: 'balanced',
             controlMode: 'web',
-            playerokCookies: 'token=sample_token_value; cf_clearance=sample_cf',
+            playerokCookies: JSON.stringify([
+              { name: 'token', value: 'sample_token_value' },
+              { name: 'cf_clearance', value: 'sample_cf' },
+            ]),
             storageBackend: 'sqlite',
             webPort: 0,
           },
@@ -370,12 +395,13 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
       await server.stop();
     }
 
-    // Verify saved config disables Telegram and enables Web Admin Panel
+    // Verify saved config disables Telegram, enables Web Admin Panel, and normalized cookies to Header String
     const mgr = new YamlConfigManager(dir);
     const saved = mgr.load({ includeEnv: false });
     expect(saved.telegram.enabled).toBe(false);
     expect(saved.web.enabled).toBe(true);
     expect(saved.storage.backend).toBe('sqlite');
+    expect(saved.playerok.api.cookies).toBe('token=sample_token_value; cf_clearance=sample_cf');
 
     // Doctor reports Telegram checks as ok when disabled
     const report = await buildDoctorReport(dir);

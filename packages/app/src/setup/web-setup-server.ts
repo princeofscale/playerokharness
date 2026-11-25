@@ -10,6 +10,7 @@ import {
   isCookiesValid,
   isProxyValid,
   isTgTokenValid,
+  normalizeCookieInput,
   StorageService,
 } from '@pkh/core';
 import { SetupConnectionTester } from './connection-tester.js';
@@ -238,15 +239,24 @@ export class WebSetupServer {
           return;
         }
 
+        const sanitizedInput: SetupFormInput = { ...input };
+        if (sanitizedInput.playerokCookies?.trim()) {
+          const normalized = normalizeCookieInput(sanitizedInput.playerokCookies);
+          sanitizedInput.playerokCookies = normalized.cookies;
+          if (!sanitizedInput.playerokUserAgent?.trim() && normalized.userAgent) {
+            sanitizedInput.playerokUserAgent = normalized.userAgent;
+          }
+        }
+
         const result = await this.withCoreContext((ctx) => {
-          const applied = SetupPresetCatalog.applyToStorage(ctx.storage, input);
+          const applied = SetupPresetCatalog.applyToStorage(ctx.storage, sanitizedInput);
           const ownerCode = ctx.access.getOwnerCode();
           return {
             settingsPath: applied.settingsPath,
             credentialsPath: applied.credentialsPath,
             profilePatchPath: applied.profilePatchPath,
             ownerCode,
-            profile: input.profile?.trim() || 'default',
+            profile: sanitizedInput.profile?.trim() || 'default',
           };
         });
 

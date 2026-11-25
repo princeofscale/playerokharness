@@ -16,31 +16,139 @@ export function stripHtml(text: string): string {
   return String(text ?? '').replace(/<[^>]+>/g, '');
 }
 
-export function isCookiesValid(cookieStr: string): boolean {
-  if (!cookieStr || !cookieStr.includes('=')) return false;
-  const parts = cookieStr.split(';');
-  for (const raw of parts) {
+export type CookieInputFormat = 'empty' | 'header-string' | 'cookie-editor-json' | 'curl';
+
+export interface NormalizedCookieInput {
+  cookies: string;
+  userAgent?: string;
+  format: CookieInputFormat;
+  pairs: Record<string, string>;
+}
+
+function unquoteShellArg(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  ) {
+    return trimmed.slice(1, -1).replace(/\\(["'\\])/g, '$1');
+  }
+  return trimmed;
+}
+
+function parseHeaderCookiePairs(rawHeader: string): Record<string, string> | null {
+  const cleaned = rawHeader.trim().replace(/^cookie\s*:\s*/i, '').trim();
+  if (!cleaned || !cleaned.includes('=')) return null;
+  const pairs: Record<string, string> = {};
+  for (const raw of cleaned.split(';')) {
     const part = raw.trim();
     if (!part) continue;
     const eq = part.indexOf('=');
-    if (eq <= 0 || eq === part.length - 1) return false;
+    if (eq <= 0) return null;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (!key || /\s/.test(key)) return null;
+    pairs[key] = val;
   }
-  return true;
+  return Object.keys(pairs).length > 0 ? pairs : null;
+}
+
+/**
+ * Normalizes cookies pasted in any common format:
+ * - Cookie-Editor -> Export -> Header String (`token=...; cf_clearance=...`)
+ * - Raw `Cookie: ...` header copied from DevTools Network
+ * - Cookie-Editor -> Export -> JSON (`[{"name":"token","value":"..."}]`)
+ * - DevTools `Copy as cURL` (extracts both cookie header and User-Agent)
+ */
+export function normalizeCookieInput(rawInput: string): NormalizedCookieInput {
+  const raw = String(rawInput ?? '').trim();
+  if (!raw) {
+    return { cookies: '', format: 'empty', pairs: {} };
+  }
+
+  // 1. Cookie-Editor JSON array export
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        const pairs: Record<string, string> = {};
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as { name?: unknown; value?: unknown };
+          if (typeof rec.name === 'string' && rec.name.trim() && typeof rec.value === 'string') {
+            pairs[rec.name.trim()] = rec.value.trim();
+          }
+        }
+        const keys = Object.keys(pairs);
+        if (keys.length > 0) {
+          return {
+            cookies: keys.map((k) => `${k}=${pairs[k]}`).join('; '),
+            format: 'cookie-editor-json',
+            pairs,
+          };
+        }
+      }
+    } catch {
+      // Fall through to header string parsing
+    }
+  }
+
+  // 2. DevTools "Copy as cURL" snippet
+  if (/^curl(?:\.exe)?\s+/i.test(raw)) {
+    const cookieMatch =
+      raw.match(/(?:^|\s)(?:-b|--cookie)\s+('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/i) ??
+      raw.match(/(?:^|\s)(?:-H|--header)\s+(['"])\s*cookie\s*:\s*([^'"]+)\1/i);
+    const uaMatch =
+      raw.match(/(?:^|\s)(?:-H|--header)\s+(['"])\s*user-agent\s*:\s*([^'"]+)\1/i) ??
+      raw.match(/(?:^|\s)(?:-A|--user-agent)\s+('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/i);
+
+    const rawCookieVal = cookieMatch
+      ? cookieMatch.length >= 3 && cookieMatch[2]
+        ? cookieMatch[2].trim()
+        : unquoteShellArg(cookieMatch[1] ?? '')
+      : '';
+    const userAgent = uaMatch
+      ? (uaMatch.length >= 3 && uaMatch[2]
+          ? uaMatch[2].trim()
+          : unquoteShellArg(uaMatch[1] ?? '')
+        ).trim() || undefined
+      : undefined;
+
+    const pairs = parseHeaderCookiePairs(rawCookieVal);
+    if (pairs) {
+      return {
+        cookies: Object.entries(pairs)
+          .map(([k, v]) => `${k}=${v}`)
+          .join('; '),
+        userAgent,
+        format: 'curl',
+        pairs,
+      };
+    }
+  }
+
+  // 3. Standard Cookie-Editor Header String or raw `Cookie: ...` header
+  const pairs = parseHeaderCookiePairs(raw);
+  if (pairs) {
+    return {
+      cookies: Object.entries(pairs)
+        .map(([k, v]) => `${k}=${v}`)
+        .join('; '),
+      format: 'header-string',
+      pairs,
+    };
+  }
+
+  return { cookies: '', format: 'empty', pairs: {} };
+}
+
+export function isCookiesValid(cookieStr: string): boolean {
+  const normalized = normalizeCookieInput(cookieStr);
+  return Object.keys(normalized.pairs).length > 0;
 }
 
 export function parseCookieString(cookieStr: string): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const raw of cookieStr.split(';')) {
-    const part = raw.trim();
-    if (!part) continue;
-    const eq = part.indexOf('=');
-    if (eq > 0) {
-      const key = part.slice(0, eq).trim();
-      const val = part.slice(eq + 1).trim();
-      if (key) result[key] = val;
-    }
-  }
-  return result;
+  return normalizeCookieInput(cookieStr).pairs;
 }
 
 export function isUserAgentValid(ua: string): boolean {
