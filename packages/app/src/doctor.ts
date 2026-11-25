@@ -80,13 +80,13 @@ export function readQueueStats(dataDir: string): DoctorQueueState | null {
  */
 export async function buildDoctorReport(
   dataDir: string,
-  options: { pluginsDir?: string } = {},
+  options: { pluginsDir?: string; profile?: string } = {},
 ): Promise<DoctorReport> {
   const resolvedDataDir = path.resolve(dataDir);
   const pluginsDir =
     options.pluginsDir ?? process.env.PKH_PLUGINS_DIR ?? path.join(resolvedDataDir, 'plugins');
   const ctx = new Context();
-  await ctx.use(StorageService, { baseDir: resolvedDataDir });
+  await ctx.use(StorageService, { baseDir: resolvedDataDir, profile: options.profile });
 
   try {
     const config = ctx.storage.getConfig();
@@ -140,11 +140,9 @@ export async function buildDoctorReport(
 
     const queue = readQueueStats(resolvedDataDir);
 
-    const webPort = process.env.PKH_WEB_PORT ?? '8787';
-    const webEnabled = ['1', 'true', 'yes', 'on'].includes(
-      (process.env.PKH_WEB_ENABLED ?? '').toLowerCase(),
-    );
-    const webTokenPresent = Boolean(process.env.PKH_WEB_TOKEN);
+    const webPort = String(config.web.port);
+    const webEnabled = Boolean(config.web.enabled);
+    const webTokenPresent = Boolean(config.web.token);
 
     // Read-only hash check: an offline `doctor` must see a tampered plugin file even
     // when the bot is not running.

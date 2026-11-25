@@ -12,13 +12,17 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@pkh/core": "workspace:*",
+    "@clack/prompts": "^1.9.0",
     "@pkh/adapter": "workspace:*",
+    "@pkh/core": "workspace:*",
     "@pkh/plugin-analytics": "workspace:*",
     "@pkh/plugin-automation": "workspace:*",
     "@pkh/plugin-retry-queue": "workspace:*",
     "@pkh/plugin-telegram": "workspace:*",
     "@pkh/plugin-web": "workspace:*",
-    "cordis": "4.0.0-rc.13"
+    "citty": "^0.2.2",
+    "cordis": "4.0.0-rc.13",
+    "picocolors": "^1.1.1",
+    "yaml": "^2.9.1"
   }
 }

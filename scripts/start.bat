@@ -14,7 +14,7 @@ if not "%PKH_SKIP_BUILD%"=="1" (
   call pnpm build
 )
 
-if not exist "bot_settings\config.json" (
+if not exist "settings.yaml" if not exist "bot_settings\config.json" (
   node packages\app\dist\cli.js setup --data-dir "%CD%"
 )
 

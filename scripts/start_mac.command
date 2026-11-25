@@ -16,7 +16,7 @@ if [ "${PKH_SKIP_BUILD:-0}" != "1" ]; then
   pnpm build
 fi
 
-if [ ! -f "bot_settings/config.json" ]; then
+if [ ! -f "settings.yaml" ] && [ ! -f "bot_settings/config.json" ]; then
   node packages/app/dist/cli.js setup --data-dir "${APP_DIR}"
 fi
 

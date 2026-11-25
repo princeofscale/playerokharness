@@ -4,11 +4,14 @@ import {
   AuditService,
   BlacklistService,
   BootReportService,
+  ConfigWatcher,
   Context,
+  ExtensionRegistryService,
   LockService,
   LogSinkService,
   PluginManagerService,
   safeInterval,
+  SchedulerService,
   StorageService,
   UpdaterService,
   VERSION,
@@ -28,6 +31,12 @@ import { WebDashboardService } from '@pkh/plugin-web';
 
 export interface AppOptions {
   dataDir?: string;
+  /** Optional layered configuration profile (`profiles/<profile>/pkh.patch.yaml`). */
+  profile?: string;
+  /** Optional storage backend override (`'json' | 'sqlite'`). */
+  storageBackend?: 'json' | 'sqlite';
+  /** Watch `settings.yaml` / profile patch for hot-reload (defaults to `enableTimers !== false`). */
+  watchConfig?: boolean;
   pluginsDir?: string;
   dryRun?: boolean;
   enableTelegram?: boolean;
@@ -44,6 +53,7 @@ export interface AppOptions {
   webHost?: string;
   webPort?: number;
   webToken?: string;
+  webSecureCookie?: boolean;
 }
 
 export interface PlayerokApplication {
@@ -58,8 +68,17 @@ export async function createApplication(options: AppOptions = {}): Promise<Playe
   const dataDir = path.resolve(options.dataDir ?? process.cwd());
   const ctx = new Context();
 
-  await ctx.use(StorageService, { baseDir: dataDir });
+  await ctx.use(StorageService, {
+    baseDir: dataDir,
+    profile: options.profile,
+    backend: options.storageBackend,
+  });
+  await ctx.use(ExtensionRegistryService);
+  await ctx.use(SchedulerService);
   await ctx.use(LogSinkService, { silentConsole: options.silentConsole });
+  if (options.watchConfig ?? options.enableTimers !== false) {
+    new ConfigWatcher(ctx, ctx.storage).start();
+  }
   await ctx.use(LockService);
   await ctx.use(AccessService);
   await ctx.use(BlacklistService);
@@ -118,14 +137,16 @@ export async function createApplication(options: AppOptions = {}): Promise<Playe
   // Root-mounted so the Telegram panel and the web dashboard can read it via ctx.get().
   await ctx.use(AnalyticsService, { enableBackfill: options.enableTimers !== false });
 
-  const webEnabled = options.enableWeb ?? isTruthyEnv(process.env.PKH_WEB_ENABLED);
+  const webCfg = ctx.storage.getConfig().web;
+  const webEnabled = options.enableWeb ?? webCfg.enabled;
   // The dashboard binds inside an effect, which cordis does not await; `ready` keeps
   // startup ordering deterministic and turns a bind failure into a log line.
   await ctx.use(WebDashboardService, {
     enabled: webEnabled,
-    host: options.webHost ?? process.env.PKH_WEB_HOST,
-    port: options.webPort ?? (process.env.PKH_WEB_PORT ? Number(process.env.PKH_WEB_PORT) : undefined),
-    token: options.webToken ?? process.env.PKH_WEB_TOKEN,
+    host: options.webHost ?? webCfg.host,
+    port: options.webPort ?? webCfg.port,
+    token: options.webToken ?? webCfg.token,
+    secureCookie: options.webSecureCookie ?? webCfg.secure_cookie,
   });
 
   const dashboard = ctx.get('webDashboard', false);
@@ -292,9 +313,4 @@ export async function runDryRunSimulation(ctx: Context): Promise<void> {
   log.info(
     `Итог симуляции: отправлено сообщений=${mock.sentMessages.length}, обновлено сделок=${mock.updatedDeals.length}, восстановлено товаров=${mock.publishedItems.length}`,
   );
-}
-
-function isTruthyEnv(value: string | undefined): boolean {
-  if (!value) return false;
-  return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
 }

@@ -1,0 +1,24 @@
+services:
+  playerokharness:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: playerokharness:latest
+    container_name: pkh-bot
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      PKH_DATA_DIR: /data
+      PKH_STORAGE_BACKEND: sqlite
+      PKH_LOG_FORMAT: json
+      PKH_WEB_ENABLED: "true"
+      PKH_WEB_HOST: "0.0.0.0"
+      PKH_WEB_PORT: "8787"
+      # Задайте токен (обязателен при 0.0.0.0) и секреты через .credentials.yaml внутри ./data
+      # либо передайте через окружение контейнера:
+      # PKH_WEB_TOKEN: "change-me-strong-token"
+      # PKH_TELEGRAM_TOKEN: ""
+      # PKH_PLAYEROK_COOKIES: ""

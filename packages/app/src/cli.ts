@@ -1,336 +1,87 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline/promises';
-import { stdin as input, stdout as output } from 'node:process';
+import { defineCommand, runMain } from 'citty';
+import pc from 'picocolors';
 import {
-  AccessService,
+  BackupService,
   Context,
-  isCookiesValid,
-  isProxyValid,
-  isTgTokenValid,
-  normalizeCustomApiUrl,
+  PluginManagerService,
   StorageService,
   VERSION,
+  YamlConfigManager,
   type BootMarker,
 } from '@pkh/core';
 import { createApplication, runDryRunSimulation } from './bootstrap.js';
 import { buildDoctorReport } from './doctor.js';
+import { SetupWizard } from './setup/cli-wizard.js';
+import type { SetupMode } from './setup/presets.js';
 
-interface ParsedArgs {
-  command: string;
-  flags: Record<string, string | boolean>;
-  problems: string[];
+function resolveDataDir(raw?: string): string {
+  return path.resolve(raw?.trim() || process.env.PKH_DATA_DIR || process.cwd());
 }
 
-/** Флаги, которым требуется значение. Всё, что не перечислено, считается опечаткой. */
-const VALUE_FLAGS = new Set(['data-dir', 'plugins-dir', 'from', 'web-port', 'web-host', 'web-token']);
-const BOOLEAN_FLAGS = new Set(['dry-run', 'simulate', 'no-telegram', 'web', 'help', 'json']);
-
-function parseArgs(argv: string[]): ParsedArgs {
-  const args = argv.slice(2);
-  let command = 'start';
-  let commandSeen = false;
-  const flags: Record<string, string | boolean> = {};
-  const problems: string[] = [];
-
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '-h') {
-      flags.help = true;
-      continue;
-    }
-    if (!arg.startsWith('-')) {
-      // Команда — первый позиционный аргумент; флаги могут стоять до неё.
-      if (commandSeen) problems.push(`лишний аргумент «${arg}»`);
-      else {
-        command = arg;
-        commandSeen = true;
-      }
-      continue;
-    }
-    if (!arg.startsWith('--')) {
-      problems.push(`неизвестный флаг «${arg}»`);
-      continue;
-    }
-    const key = arg.slice(2);
-    if (BOOLEAN_FLAGS.has(key)) {
-      flags[key] = true;
-      continue;
-    }
-    if (!VALUE_FLAGS.has(key)) {
-      // Опечатка вроде --dryrun не должна молча запускать бота в реальном режиме
-      problems.push(`неизвестный флаг «${arg}»`);
-      continue;
-    }
-    const next = args[i + 1];
-    if (next === undefined || next.startsWith('-')) {
-      problems.push(`флаг «${arg}» требует значение`);
-      continue;
-    }
-    flags[key] = next;
-    i += 1;
-  }
-  return { command, flags, problems };
+function resolvePluginsDir(raw?: string): string | undefined {
+  return raw?.trim() || process.env.PKH_PLUGINS_DIR || undefined;
 }
 
-function printHelp(): void {
-  console.log(`
-PlayerOK Harness (pkh) v${VERSION} — Cordis 4 + TypeScript
+const commonDataArgs = {
+  'data-dir': {
+    type: 'string' as const,
+    description: 'Каталог данных (settings.yaml, .credentials.yaml, bot_data/, plugins/)',
+  },
+  profile: {
+    type: 'string' as const,
+    description: 'Профиль конфигурации (profiles/<имя>/pkh.patch.yaml)',
+  },
+};
 
-Использование:
-  pkh [команда] [флаги]
-
-Команды:
-  start          Запустить PlayerOK Harness (по умолчанию)
-  setup          Интерактивная настройка токена Telegram, прокси и cookies PlayerOK
-  doctor         Диагностика конфигурации, переменных окружения и готовности к запуску
-  plugins        Показать установленные внешние плагины в папке plugins/
-  import-config  Импортировать JSON-настройки и данные из внешнего каталога (--from <путь>)
-
-Флаги:
-  --dry-run            Запуск с MockPlayerokTransport без реальных сетевых запросов
-  --simulate           Выполнить демо-сценарий событий в режиме --dry-run и завершиться
-  --no-telegram        Не запускать Telegram-бота
-  --web                Поднять локальный read-only дашборд (по умолчанию 127.0.0.1:8787)
-  --web-port <порт>    Порт дашборда (или PKH_WEB_PORT)
-  --web-host <хост>    Адрес дашборда; не-loopback требует токен
-  --web-token <токен>  Токен доступа к дашборду (или PKH_WEB_TOKEN)
-  --data-dir <путь>    Каталог для bot_settings/, bot_data/, logs/, plugins/
-  --plugins-dir <путь> Каталог внешних плагинов
-  --from <путь>        Исходный каталог для команды import-config
-  --json               Команда doctor: вывести отчёт одним JSON-объектом
-  -h, --help           Показать справку
-`);
-}
-
-async function runSetup(dataDir: string): Promise<void> {
-  const ctx = new Context();
-  await ctx.use(StorageService, { baseDir: dataDir });
-  await ctx.use(AccessService);
-
-  const rl = readline.createInterface({ input, output });
-  try {
-    console.log(`\n⚙️ Первичная настройка PlayerOK Harness (pkh) v${VERSION} (${dataDir})\n`);
-    const cfg = ctx.storage.getConfig();
-
-    const token = (await rl.question(`Telegram Bot Token [${cfg.telegram.api.token ? 'задан' : 'пусто'}]: `)).trim();
-    if (token) {
-      if (!isTgTokenValid(token)) {
-        console.log('⚠️ Формат токена не похож на стандартный Telegram Bot Token, сохраняю как есть.');
-      }
-      cfg.telegram.api.token = token;
-    }
-
-    const customApi = (
-      await rl.question(
-        `Кастомный Telegram API URL / Cloudflare Worker (Enter чтобы пропустить) [${cfg.telegram.api.custom_api_url || 'нет'}]: `,
-      )
-    ).trim();
-    if (customApi) {
-      cfg.telegram.api.custom_api_url = normalizeCustomApiUrl(customApi);
-    }
-
-    const tgProxy = (
-      await rl.question(`Прокси для Telegram (ip:port или user:pass@ip:port, Enter пропуск) [${cfg.telegram.api.proxy || 'нет'}]: `)
-    ).trim();
-    if (tgProxy) {
-      if (!isProxyValid(tgProxy)) console.log('⚠️ Нестандартный формат прокси.');
-      cfg.telegram.api.proxy = tgProxy;
-    }
-
-    const cookies = (
-      await rl.question(`PlayerOK Cookies (Enter чтобы пропустить или оставить текущие): `)
-    ).trim();
-    if (cookies) {
-      if (!isCookiesValid(cookies)) console.log('⚠️ Строка cookies выглядит некорректно.');
-      cfg.playerok.api.cookies = cookies;
-    }
-
-    ctx.storage.setConfig(cfg);
-    const ownerCode = ctx.access.getOwnerCode();
-    console.log(`\n✅ Конфигурация сохранена в ${ctx.storage.getStorePath('config')}`);
-    console.log(`🔑 Одноразовый код владельца: owner_${ownerCode}`);
-    console.log('   Передайте его боту командой /start owner_<код> после запуска.\n');
-  } finally {
-    rl.close();
-    await ctx.fiber.dispose();
-  }
-}
-
-async function runDoctor(dataDir: string, pluginsDir: string | undefined, jsonOutput: boolean): Promise<void> {
-  const report = await buildDoctorReport(dataDir, { pluginsDir });
-
-  // --json is for machines: exactly one object on stdout, nothing else. Everything
-  // below renders the same data as before, so human output stays byte-identical.
-  if (jsonOutput) {
-    console.log(JSON.stringify(report, null, 2));
-    return;
+async function executeStart(args: {
+  'data-dir'?: string;
+  'plugins-dir'?: string;
+  profile?: string;
+  storage?: string;
+  'dry-run'?: boolean;
+  simulate?: boolean;
+  'no-telegram'?: boolean;
+  web?: boolean;
+  'web-host'?: string;
+  'web-port'?: string;
+  'web-token'?: string;
+}): Promise<void> {
+  const dataDir = resolveDataDir(args['data-dir']);
+  const pluginsDir = resolvePluginsDir(args['plugins-dir']);
+  const profile = args.profile?.trim() || undefined;
+  const storageRaw = args.storage?.trim();
+  if (storageRaw && storageRaw !== 'json' && storageRaw !== 'sqlite') {
+    throw new Error(`Некорректный --storage «${storageRaw}» (допустимо: json, sqlite)`);
   }
 
-  console.log(`\n🩺 Диагностика PlayerOK Harness (pkh) v${report.version}\n`);
-  for (const check of report.checks) {
-    console.log(`  ${check.ok ? '✅' : '⚠️'} ${check.label}: ${check.detail}`);
-  }
+  const dryRun = Boolean(args['dry-run'] || args.simulate);
+  const simulate = Boolean(args.simulate);
+  const enableTelegram = !args['no-telegram'] && !simulate;
 
-  // Operational state that an operator needs before a restart, read without booting.
-  const { queue } = report;
-  if (queue) {
-    console.log(
-      `  ${queue.dead > 0 ? '⚠️' : '✅'} Очередь повторов: ожидает ${queue.pending}, в Dead-Letter ${queue.dead}`,
-    );
-  }
-  const { bootMarker } = report;
-  if (bootMarker) {
-    console.log(`  ⚠️ Boot-маркер: «${bootMarker.action}» (прошлый запуск не завершился штатно)`);
-  }
-  const webOn = report.web.enabled;
-  const webPort = report.web.port;
-  const webToken = report.web.tokenPresent;
-  console.log(
-    `  ${webOn ? '✅' : '⚠️'} Веб-панель: ${webOn ? `включена (порт ${webPort})` : 'выключена (--web или PKH_WEB_ENABLED=true)'}${webOn && !webToken ? ' — токен не задан, только loopback' : ''}`,
-  );
-  console.log('');
-}
-
-function runPluginsList(dataDir: string, pluginsDir?: string): void {
-  const targetDir = path.resolve(pluginsDir ?? path.join(dataDir, 'plugins'));
-  fs.mkdirSync(targetDir, { recursive: true });
-  const entries = fs.readdirSync(targetDir, { withFileTypes: true });
-  console.log(`\n🔌 Плагины pkh в ${targetDir}:\n`);
-  const filtered = entries.filter((e) => !e.name.startsWith('.') && e.name !== 'node_modules');
-  if (filtered.length === 0) {
-    console.log('  (пусто — поместите .mjs/.js файл или папку с index.mjs)');
-  } else {
-    for (const e of filtered) {
-      console.log(`  • ${e.name}${e.isDirectory() ? '/' : ''}`);
-    }
-  }
-  console.log('');
-}
-
-async function runImportConfig(fromDir: string, dataDir: string): Promise<void> {
-  const srcRoot = path.resolve(fromDir);
-  if (!fs.existsSync(srcRoot)) {
-    throw new Error(`Исходный каталог не найден: ${srcRoot}`);
-  }
-
-  const folders = ['bot_settings', 'bot_data'];
-  // Копия текущих файлов: неудачный импорт (невалидный JSON/Zod) не должен уничтожать рабочий конфиг —
-  // StorageService при чтении битого файла перезаписывает .bak именно битым содержимым.
-  const backupRoot = path.join(
-    dataDir,
-    `import-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`,
-  );
-  let copied = 0;
-  let backedUp = 0;
-
-  for (const folder of folders) {
-    const srcFolder = path.join(srcRoot, folder);
-    if (!fs.existsSync(srcFolder)) continue;
-    const dstFolder = path.join(dataDir, folder);
-    fs.mkdirSync(dstFolder, { recursive: true });
-
-    for (const file of fs.readdirSync(srcFolder)) {
-      if (!file.endsWith('.json')) continue;
-      const dstPath = path.join(dstFolder, file);
-      if (fs.existsSync(dstPath)) {
-        const backupFolder = path.join(backupRoot, folder);
-        fs.mkdirSync(backupFolder, { recursive: true });
-        fs.copyFileSync(dstPath, path.join(backupFolder, file));
-        backedUp += 1;
-      }
-      fs.copyFileSync(path.join(srcFolder, file), dstPath);
-      copied += 1;
-    }
-  }
-
-  const ctx = new Context();
-  await ctx.use(StorageService, { baseDir: dataDir });
-  ctx.storage.getConfig();
-  ctx.storage.getMessages();
-  ctx.storage.getBlacklist();
-  await ctx.fiber.dispose();
-
-  console.log(
-    `✅ Импорт завершён: скопировано и проверено JSON-файлов: ${copied} (${srcRoot} -> ${dataDir})` +
-      (backedUp > 0 ? `\n💾 Резервная копия прежних файлов: ${backupRoot}` : ''),
-  );
-}
-
-async function main(): Promise<void> {
-  const { command, flags, problems } = parseArgs(process.argv);
-  if (flags.help) {
-    printHelp();
-    return;
-  }
-  if (problems.length > 0) {
-    console.error(`Некорректные аргументы командной строки:\n  - ${problems.join('\n  - ')}`);
-    printHelp();
-    process.exitCode = 1;
-    return;
-  }
-
-  const dataDir = path.resolve(
-    typeof flags['data-dir'] === 'string'
-      ? flags['data-dir']
-      : process.env.PKH_DATA_DIR || process.cwd(),
-  );
-  const pluginsDir =
-    typeof flags['plugins-dir'] === 'string'
-      ? flags['plugins-dir']
-      : process.env.PKH_PLUGINS_DIR || undefined;
-
-  if (command === 'setup') {
-    await runSetup(dataDir);
-    return;
-  }
-  if (command === 'doctor') {
-    await runDoctor(dataDir, pluginsDir, Boolean(flags.json));
-    return;
-  }
-  if (command === 'plugins') {
-    runPluginsList(dataDir, pluginsDir);
-    return;
-  }
-  if (command === 'import-config') {
-    const fromDir = typeof flags.from === 'string' ? flags.from : '';
-    if (!fromDir) {
-      throw new Error('Укажите исходный каталог через --from <путь>');
-    }
-    await runImportConfig(fromDir, dataDir);
-    return;
-  }
-
-  if (command !== 'start') {
-    console.error(`Неизвестная команда: ${command}`);
-    printHelp();
-    process.exitCode = 1;
-    return;
-  }
-
-  const dryRun = Boolean(flags['dry-run'] || flags.simulate);
-  const simulate = Boolean(flags.simulate);
-  const enableTelegram = !flags['no-telegram'] && !simulate;
-
-  const webPortRaw = typeof flags['web-port'] === 'string' ? Number(flags['web-port']) : undefined;
-  if (webPortRaw !== undefined && (!Number.isInteger(webPortRaw) || webPortRaw < 0 || webPortRaw > 65535)) {
-    console.error(`Некорректный --web-port: ${String(flags['web-port'])}`);
-    process.exitCode = 1;
-    return;
+  const webPortRaw = args['web-port'] !== undefined ? Number(args['web-port']) : undefined;
+  if (
+    webPortRaw !== undefined &&
+    (!Number.isInteger(webPortRaw) || webPortRaw < 0 || webPortRaw > 65535)
+  ) {
+    throw new Error(`Некорректный --web-port: ${String(args['web-port'])}`);
   }
 
   const app = await createApplication({
     dataDir,
+    profile,
+    storageBackend: storageRaw as 'json' | 'sqlite' | undefined,
     pluginsDir,
     dryRun,
     enableTelegram,
     enableTimers: !simulate,
     enableInstanceLock: !simulate,
-    enableWeb: Boolean(flags.web),
-    webHost: typeof flags['web-host'] === 'string' ? flags['web-host'] : undefined,
+    enableWeb: args.web ? true : undefined,
+    webHost: args['web-host']?.trim() || undefined,
     webPort: webPortRaw,
-    webToken: typeof flags['web-token'] === 'string' ? flags['web-token'] : undefined,
+    webToken: args['web-token']?.trim() || undefined,
   });
 
   const dashboard = app.ctx.get('webDashboard', false);
@@ -338,7 +89,7 @@ async function main(): Promise<void> {
     const shown = dashboard.address.host === '0.0.0.0' ? '127.0.0.1' : dashboard.address.host;
     app.ctx
       .logger('pkh')
-      .info(`Дашборд: http://${shown}:${dashboard.address.port}/ (read-only, нужен токен)`);
+      .info(`Дашборд: http://${shown}:${dashboard.address.port}/ (админка: /admin)`);
   }
 
   let shuttingDown = false;
@@ -358,10 +109,6 @@ async function main(): Promise<void> {
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
 
-  // Команда /restart в Telegram: сервис ставит boot-marker и шлёт 'bot/shutdown'.
-  // Завершаем процесс, чтобы супервизор (systemd Restart=always / start_mac.command)
-  // поднял его снова, а отчёт о запуске отредактировал то же сообщение.
-  // Обычные остановки (SIGINT/SIGTERM, simulate) маркера 'restart' не имеют.
   app.ctx.on('bot/shutdown', () => {
     const marker = app.ctx.storage.get<BootMarker>('boot_marker');
     if (marker?.action !== 'restart') return;
@@ -376,7 +123,403 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error('❌ Фатальная ошибка:', err instanceof Error ? err.message : err);
-  process.exit(1);
+const startCommand = defineCommand({
+  meta: {
+    name: 'start',
+    description: 'Запустить PlayerOK Harness',
+  },
+  args: {
+    ...commonDataArgs,
+    'plugins-dir': { type: 'string', description: 'Каталог внешних плагинов' },
+    storage: { type: 'string', description: 'Бэкенд хранилища: json | sqlite (WAL)' },
+    'dry-run': { type: 'boolean', description: 'Запуск с MockPlayerokTransport без сети' },
+    simulate: { type: 'boolean', description: 'Прогнать демо-сценарий в dry-run и завершиться' },
+    'no-telegram': { type: 'boolean', description: 'Отключить Telegram-бота' },
+    web: { type: 'boolean', description: 'Включить веб-дашборд и админ-панель' },
+    'web-host': { type: 'string', description: 'Хост веб-панели (не-loopback требует токен)' },
+    'web-port': { type: 'string', description: 'Порт веб-панели' },
+    'web-token': { type: 'string', description: 'Токен доступа к веб-панели' },
+  },
+  async run({ args }) {
+    await executeStart(args);
+  },
 });
+
+const setupCommand = defineCommand({
+  meta: {
+    name: 'setup',
+    description: 'Мастер первичной настройки (CLI / Web localhost / Telegram)',
+  },
+  args: {
+    ...commonDataArgs,
+    mode: { type: 'string', description: 'Режим мастера: cli | web | telegram' },
+    'setup-port': { type: 'string', description: 'Порт локального веб-мастера (по умолчанию 8788)' },
+  },
+  async run({ args }) {
+    const rawMode = args.mode?.trim().toLowerCase();
+    if (rawMode && !['cli', 'web', 'telegram'].includes(rawMode)) {
+      throw new Error(`Некорректный --mode «${rawMode}» (допустимо: cli, web, telegram)`);
+    }
+    const setupPort = args['setup-port'] !== undefined ? Number(args['setup-port']) : undefined;
+    const wizard = new SetupWizard({
+      dataDir: resolveDataDir(args['data-dir']),
+      profile: args.profile?.trim() || undefined,
+      mode: rawMode as SetupMode | undefined,
+      setupPort,
+    });
+    await wizard.run();
+  },
+});
+
+const configCommand = defineCommand({
+  meta: {
+    name: 'config',
+    description: 'Управление слоистой YAML-конфигурацией (dump, path, profiles, validate, diff)',
+  },
+  subCommands: {
+    dump: defineCommand({
+      meta: { name: 'dump', description: 'Вывести скомпилированный YAML-конфиг (секреты скрыты)' },
+      args: commonDataArgs,
+      run({ args }) {
+        const mgr = new YamlConfigManager(resolveDataDir(args['data-dir']), args.profile);
+        console.log(mgr.dumpCompiledYaml());
+      },
+    }),
+    path: defineCommand({
+      meta: { name: 'path', description: 'Показать пути к settings.yaml, .credentials.yaml и профилю' },
+      args: commonDataArgs,
+      run({ args }) {
+        const mgr = new YamlConfigManager(resolveDataDir(args['data-dir']), args.profile);
+        console.log(`settings:    ${mgr.settingsPath}`);
+        console.log(`credentials: ${mgr.credentials.filePath}`);
+        if (mgr.activeProfile) {
+          console.log(`profile:     ${mgr.profiles.getPatchPath(mgr.activeProfile)}`);
+        }
+      },
+    }),
+    profiles: defineCommand({
+      meta: { name: 'profiles', description: 'Список доступных профилей в profiles/' },
+      args: commonDataArgs,
+      run({ args }) {
+        const mgr = new YamlConfigManager(resolveDataDir(args['data-dir']), args.profile);
+        const list = mgr.profiles.listProfiles();
+        console.log(
+          list.length === 0 ? 'Профили пока не созданы (используется default).' : list.join('\n'),
+        );
+      },
+    }),
+    validate: defineCommand({
+      meta: { name: 'validate', description: 'Проверить синтаксис и схему settings.yaml / профиля / секретов' },
+      args: {
+        ...commonDataArgs,
+        json: { type: 'boolean', description: 'Вывести отчёт в JSON' },
+      },
+      run({ args }) {
+        const mgr = new YamlConfigManager(resolveDataDir(args['data-dir']), args.profile);
+        const report = mgr.validate();
+        if (args.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(
+            report.ok
+              ? pc.green(`✅ Конфигурация валидна (профиль: ${report.activeProfile})`)
+              : pc.red(`❌ Найдены ошибки конфигурации (${report.errors.length})`),
+          );
+          for (const w of report.warnings) console.log(pc.yellow(`  ⚠️ ${w}`));
+          for (const e of report.errors) console.log(pc.red(`  ✖ ${e}`));
+        }
+        if (!report.ok) process.exitCode = 1;
+      },
+    }),
+    diff: defineCommand({
+      meta: { name: 'diff', description: 'Показать отличия профиля относительно базового settings.yaml' },
+      args: commonDataArgs,
+      run({ args }) {
+        const profile = args.profile?.trim();
+        if (!profile) {
+          throw new Error('Укажите профиль через --profile <имя>');
+        }
+        const mgr = new YamlConfigManager(resolveDataDir(args['data-dir']), profile);
+        const diffs = mgr.diffProfile(profile);
+        if (diffs.length === 0) {
+          console.log(`Профиль «${profile}» не отличается от базового settings.yaml.`);
+          return;
+        }
+        for (const d of diffs) {
+          console.log(`${pc.cyan(d.path)}: ${pc.dim(JSON.stringify(d.base))} -> ${pc.green(JSON.stringify(d.profile))}`);
+        }
+      },
+    }),
+  },
+});
+
+const pluginsCommand = defineCommand({
+  meta: {
+    name: 'plugins',
+    description: 'Управление внешними плагинами Cordis 4 (list, create)',
+  },
+  subCommands: {
+    list: defineCommand({
+      meta: { name: 'list', description: 'Список установленных внешних плагинов' },
+      args: {
+        'data-dir': commonDataArgs['data-dir'],
+        'plugins-dir': { type: 'string', description: 'Каталог плагинов' },
+      },
+      run({ args }) {
+        const dataDir = resolveDataDir(args['data-dir']);
+        const targetDir = path.resolve(resolvePluginsDir(args['plugins-dir']) ?? path.join(dataDir, 'plugins'));
+        fs.mkdirSync(targetDir, { recursive: true });
+        const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+        console.log(`\n🔌 Плагины pkh в ${targetDir}:\n`);
+        const filtered = entries.filter((e) => !e.name.startsWith('.') && e.name !== 'node_modules');
+        if (filtered.length === 0) {
+          console.log('  (пусто — создайте шаблон командой: pkh plugins create my-plugin)');
+        } else {
+          for (const e of filtered) {
+            console.log(`  • ${e.name}${e.isDirectory() ? '/' : ''}`);
+          }
+        }
+        console.log('');
+      },
+    }),
+    create: defineCommand({
+      meta: { name: 'create', description: 'Сгенерировать новый автономный OOP-плагин' },
+      args: {
+        name: { type: 'positional', required: true, description: 'Имя плагина' },
+        'data-dir': commonDataArgs['data-dir'],
+        'plugins-dir': { type: 'string', description: 'Каталог плагинов' },
+      },
+      async run({ args }) {
+        const dataDir = resolveDataDir(args['data-dir']);
+        const pluginsDir = resolvePluginsDir(args['plugins-dir']) ?? path.join(dataDir, 'plugins');
+        const ctx = new Context();
+        await ctx.use(StorageService, { baseDir: dataDir });
+        await ctx.use(PluginManagerService, { pluginsDir });
+        try {
+          const created = ctx.plugins.scaffoldPlugin(args.name);
+          console.log(`✅ Создан OOP-плагин «${created.id}»: ${created.filePath}`);
+        } finally {
+          await ctx.fiber.dispose();
+        }
+      },
+    }),
+  },
+});
+
+const backupCommand = defineCommand({
+  meta: {
+    name: 'backup',
+    description: 'Создание и восстановление резервных копий (gzip + SHA-256)',
+  },
+  subCommands: {
+    create: defineCommand({
+      meta: { name: 'create', description: 'Создать резервную копию данных и настроек' },
+      args: {
+        'data-dir': commonDataArgs['data-dir'],
+        output: { type: 'string', description: 'Путь к выходному файлу .pkhbackup.gz' },
+        'include-credentials': {
+          type: 'boolean',
+          description: 'Включить .credentials.yaml в архив (по умолчанию исключён)',
+        },
+      },
+      run({ args }) {
+        const res = BackupService.createBackup({
+          dataDir: resolveDataDir(args['data-dir']),
+          outputPath: args.output?.trim() || undefined,
+          includeCredentials: Boolean(args['include-credentials']),
+        });
+        console.log(
+          `✅ Резервная копия создана: ${res.archivePath} (${res.fileCount} файлов, ${res.bytes} байт, секреты: ${res.includesCredentials ? 'включены' : 'исключены'})`,
+        );
+      },
+    }),
+    restore: defineCommand({
+      meta: { name: 'restore', description: 'Восстановить резервную копию с проверкой SHA-256' },
+      args: {
+        'data-dir': commonDataArgs['data-dir'],
+        from: { type: 'string', required: true, description: 'Путь к файлу .pkhbackup.gz' },
+        'overwrite-credentials': {
+          type: 'boolean',
+          description: 'Перезаписать .credentials.yaml, если он есть в архиве',
+        },
+      },
+      run({ args }) {
+        const res = BackupService.restoreBackup({
+          archivePath: args.from,
+          dataDir: resolveDataDir(args['data-dir']),
+          overwriteCredentials: Boolean(args['overwrite-credentials']),
+        });
+        console.log(
+          `✅ Восстановлено файлов: ${res.restoredFiles.length} (проверено SHA-256: ${res.verifiedCount})` +
+            (res.skippedCredentials ? ' · .credentials.yaml пропущен (используйте --overwrite-credentials)' : ''),
+        );
+      },
+    }),
+  },
+});
+
+const migrateCommand = defineCommand({
+  meta: {
+    name: 'migrate',
+    description: 'Миграция хранилища (JSON -> встроенный SQLite WAL)',
+  },
+  subCommands: {
+    sqlite: defineCommand({
+      meta: { name: 'sqlite', description: 'Импортировать bot_settings/*.json и bot_data/*.json в bot_data/playerok.sqlite (WAL)' },
+      args: {
+        'data-dir': commonDataArgs['data-dir'],
+        overwrite: { type: 'boolean', description: 'Перезаписать существующие ключи в SQLite' },
+      },
+      async run({ args }) {
+        const dataDir = resolveDataDir(args['data-dir']);
+        const ctx = new Context();
+        await ctx.use(StorageService, { baseDir: dataDir });
+        try {
+          const report = ctx.storage.migrateJsonToSqlite(Boolean(args.overwrite));
+          ctx.storage.updateConfig((cfg) => {
+            cfg.storage.backend = 'sqlite';
+          });
+          console.log(
+            `✅ Миграция в SQLite WAL завершена (${ctx.storage.getSqlitePath()}): импортировано ${report.imported.length}, пропущено ${report.skipped.length}, ошибок ${report.errors.length}`,
+          );
+          if (report.errors.length > 0) {
+            for (const e of report.errors) console.error(`  ✖ ${e.store}: ${e.error}`);
+            process.exitCode = 1;
+          }
+        } finally {
+          await ctx.fiber.dispose();
+        }
+      },
+    }),
+  },
+});
+
+const doctorCommand = defineCommand({
+  meta: {
+    name: 'doctor',
+    description: 'Диагностика конфигурации, очереди, целостности плагинов и готовности',
+  },
+  args: {
+    ...commonDataArgs,
+    'plugins-dir': { type: 'string', description: 'Каталог плагинов' },
+    json: { type: 'boolean', description: 'Вывести отчёт одним JSON-объектом' },
+  },
+  async run({ args }) {
+    const report = await buildDoctorReport(resolveDataDir(args['data-dir']), {
+      pluginsDir: resolvePluginsDir(args['plugins-dir']),
+      profile: args.profile?.trim() || undefined,
+    });
+    if (args.json) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(`\n🩺 Диагностика PlayerOK Harness (pkh) v${report.version}\n`);
+    for (const check of report.checks) {
+      console.log(`  ${check.ok ? '✅' : '⚠️'} ${check.label}: ${check.detail}`);
+    }
+    if (report.queue) {
+      console.log(
+        `  ${report.queue.dead > 0 ? '⚠️' : '✅'} Очередь повторов: ожидает ${report.queue.pending}, в Dead-Letter ${report.queue.dead}`,
+      );
+    }
+    if (report.bootMarker) {
+      console.log(
+        `  ⚠️ Boot-маркер: «${report.bootMarker.action}» (прошлый запуск не завершился штатно)`,
+      );
+    }
+    console.log(
+      `  ${report.web.enabled ? '✅' : '⚠️'} Веб-панель: ${report.web.enabled ? `включена (порт ${report.web.port})` : 'выключена'}${report.web.enabled && !report.web.tokenPresent ? ' — токен не задан, только loopback' : ''}\n`,
+    );
+  },
+});
+
+const importConfigCommand = defineCommand({
+  meta: {
+    name: 'import-config',
+    description: 'Импортировать legacy JSON-настройки в settings.yaml + .credentials.yaml',
+  },
+  args: {
+    from: { type: 'string', required: true, description: 'Исходный каталог с bot_settings/ и bot_data/' },
+    'data-dir': commonDataArgs['data-dir'],
+  },
+  async run({ args }) {
+    const dataDir = resolveDataDir(args['data-dir']);
+    const srcRoot = path.resolve(args.from);
+    if (!fs.existsSync(srcRoot)) {
+      throw new Error(`Исходный каталог не найден: ${srcRoot}`);
+    }
+    const folders = ['bot_settings', 'bot_data'];
+    const backupRoot = path.join(
+      dataDir,
+      `import-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+    );
+    let copied = 0;
+    let backedUp = 0;
+
+    for (const folder of folders) {
+      const srcFolder = path.join(srcRoot, folder);
+      if (!fs.existsSync(srcFolder)) continue;
+      const dstFolder = path.join(dataDir, folder);
+      fs.mkdirSync(dstFolder, { recursive: true });
+      for (const file of fs.readdirSync(srcFolder)) {
+        if (!file.endsWith('.json')) continue;
+        const dstPath = path.join(dstFolder, file);
+        if (fs.existsSync(dstPath)) {
+          const backupFolder = path.join(backupRoot, folder);
+          fs.mkdirSync(backupFolder, { recursive: true });
+          fs.copyFileSync(dstPath, path.join(backupFolder, file));
+          backedUp += 1;
+        }
+        fs.copyFileSync(path.join(srcFolder, file), dstPath);
+        copied += 1;
+      }
+    }
+
+    const ctx = new Context();
+    await ctx.use(StorageService, { baseDir: dataDir });
+    ctx.storage.getConfig();
+    ctx.storage.getMessages();
+    ctx.storage.getBlacklist();
+    await ctx.fiber.dispose();
+
+    console.log(
+      `✅ Импорт завершён: скопировано и мигрировано в settings.yaml/.credentials.yaml (${copied} JSON-файлов)` +
+        (backedUp > 0 ? `\n💾 Резервная копия прежних файлов: ${backupRoot}` : ''),
+    );
+  },
+});
+
+const mainCommand = defineCommand({
+  meta: {
+    name: 'pkh',
+    version: VERSION,
+    description: 'PlayerOK Harness (pkh) — Cordis 4 · TypeScript OOP · Layered YAML & SQLite WAL',
+  },
+  args: {
+    ...commonDataArgs,
+    'dump-config': { type: 'boolean', description: 'Сокращение для «pkh config dump»' },
+  },
+  subCommands: {
+    start: startCommand,
+    setup: setupCommand,
+    config: configCommand,
+    plugins: pluginsCommand,
+    backup: backupCommand,
+    migrate: migrateCommand,
+    doctor: doctorCommand,
+    'import-config': importConfigCommand,
+  },
+  async run({ args }) {
+    if (args['dump-config']) {
+      const mgr = new YamlConfigManager(resolveDataDir(args['data-dir']), args.profile);
+      console.log(mgr.dumpCompiledYaml());
+      return;
+    }
+    // If invoked with no subcommand (e.g. `pkh`), default to `start`
+    if (process.argv.slice(2).every((tok) => tok.startsWith('-'))) {
+      await executeStart(args);
+    }
+  },
+});
+
+void runMain(mainCommand);
