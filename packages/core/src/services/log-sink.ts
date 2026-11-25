@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Context, Service, type Message } from 'cordis';
+import pino, { type Logger as PinoLogger } from 'pino';
 import type { StorageService } from './storage.js';
 
 export interface LogSinkConfig {
   silentConsole?: boolean;
   logFileRelativePath?: string;
+  format?: 'text' | 'json';
 }
 
 const LEVEL_LABELS: Record<string, string> = {
@@ -78,13 +80,38 @@ export class LogSinkService extends Service {
 
   public readonly logFilePath: string;
   private readonly silentConsole: boolean;
+  private readonly explicitFormat?: 'text' | 'json';
+  private readonly pinoLogger: PinoLogger;
+  private lastJsonLine = '';
 
   constructor(ctx: Context, config: LogSinkConfig = {}) {
     super(ctx, 'logSink');
     const storage = ctx.storage as StorageService;
     this.logFilePath = storage.resolvePath(config.logFileRelativePath ?? 'logs/latest.log');
     this.silentConsole = Boolean(config.silentConsole);
+    this.explicitFormat = config.format;
     fs.mkdirSync(path.dirname(this.logFilePath), { recursive: true });
+
+    this.pinoLogger = pino(
+      {
+        level: 'debug',
+        base: undefined,
+        timestamp: pino.stdTimeFunctions.isoTime,
+      },
+      {
+        write: (line: string) => {
+          this.lastJsonLine = line.trimEnd();
+          if (!this.silentConsole) {
+            process.stdout.write(line);
+          }
+          try {
+            fs.appendFileSync(this.logFilePath, line, 'utf8');
+          } catch {
+            // avoid recursive logging on fs failure
+          }
+        },
+      },
+    );
 
     ctx.logger.exporter({
       colors: false,
@@ -100,11 +127,35 @@ export class LogSinkService extends Service {
     }, 'logSink:maxSizeGuard');
   }
 
+  private isJsonFormat(): boolean {
+    if (this.explicitFormat) return this.explicitFormat === 'json';
+    if (process.env.PKH_LOG_FORMAT === 'json') return true;
+    try {
+      return this.ctx.storage.getConfig().logs.format === 'json';
+    } catch {
+      return false;
+    }
+  }
+
+  public getLastJsonLine(): string {
+    return this.lastJsonLine;
+  }
+
   private handleMessage(message: Message): void {
-    const ts = formatTimestamp(message.ts);
-    const label = LEVEL_LABELS[message.type] ?? message.type.toUpperCase();
     const scope = message.name || 'pkh';
     const text = formatArgs(message.args);
+
+    if (this.isJsonFormat()) {
+      const level =
+        message.type === 'error' || message.type === 'warn' || message.type === 'debug'
+          ? message.type
+          : 'info';
+      this.pinoLogger[level]({ scope }, text);
+      return;
+    }
+
+    const ts = formatTimestamp(message.ts);
+    const label = LEVEL_LABELS[message.type] ?? message.type.toUpperCase();
 
     const plainLine = `[${ts}] [${label}] [${scope}] ${text}`;
 

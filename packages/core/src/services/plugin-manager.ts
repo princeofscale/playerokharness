@@ -1,10 +1,8 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context, Service, type Component, type Fiber } from 'cordis';
 import type { z } from 'zod';
-import type { BotConfig } from '../schemas/settings.js';
 import type {
   ExternalPluginMeta,
   LoadedPluginRecord,
@@ -14,11 +12,16 @@ import type {
 import {
   baselinePluginIntegrity,
   forgetPluginIntegrity,
+  hashPluginFile,
   PLUGIN_INTEGRITY_MANIFEST_PATH,
+  readPluginIntegrityManifest,
   recordPluginIntegrity,
   verifyPluginIntegrity as verifyIntegrityOnDisk,
 } from './plugin-integrity.js';
-import type { StorageService } from './storage.js';
+import { PluginPermissionError, PluginSandbox } from './plugin-sandbox.js';
+import { PluginSubprocessVerifier, safePluginId } from './plugin-verifier.js';
+
+export { PluginPermissionError };
 
 export interface PluginManagerConfig {
   pluginsDir?: string;
@@ -28,18 +31,9 @@ export interface ExternalPluginModule {
   meta?: Partial<ExternalPluginMeta>;
   Config?: z.ZodType<any>;
   default?: Component;
-  apply?: (ctx: Context, config?: any) => void | Promise<void>;
+  apply?: (ctx: Context, config?: unknown) => void | Promise<void>;
   inject?: string[];
   name?: string;
-}
-
-export class PluginPermissionError extends Error {
-  constructor(pluginId: string, resource: string) {
-    super(
-      `Плагин «${pluginId}» не является доверенным (plugins.trusted) и не имеет доступа к «${resource}»`,
-    );
-    this.name = 'PluginPermissionError';
-  }
 }
 
 export class PluginConfigValidationError extends Error {
@@ -57,102 +51,8 @@ interface ManagedPluginEntry {
   fiber: Fiber | null;
 }
 
-const RESTRICTED_SERVICES = new Set(['autoWithdrawal', 'access', 'lock']);
-// 'idempotency' holds the double-delivery / double-complete guards: letting an
-// untrusted plugin rewrite it would defeat the money-safety net.
-const RESTRICTED_STORAGE_KEYS = new Set(['owner_link', 'access_requests', 'config', 'idempotency']);
-// Direct mutators bypass the per-key checks above, so they are blocked explicitly.
-const RESTRICTED_STORAGE_METHODS = new Set([
-  'markDealDelivered',
-  'markDealCompleted',
-  'rebindItem',
-  'getStorePath',
-]);
-
 const isClassComponent = (value: unknown): boolean =>
   typeof value === 'function' && /^class\b/.test(Function.prototype.toString.call(value));
-
-function safePluginId(filename: string): string {
-  const base = path.basename(filename).replace(/\.(mjs|js|zip)$/i, '');
-  const clean = base.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
-  if (!clean) return `plugin_${Date.now().toString(36)}`;
-  return /^\d/.test(clean) ? `plugin_${clean}` : clean;
-}
-
-function redactConfigForUntrusted(cfg: BotConfig): BotConfig {
-  const copy = structuredClone(cfg);
-  copy.telegram.api.token = '';
-  copy.telegram.bot.password = '';
-  copy.playerok.api.cookies = '';
-  return copy;
-}
-
-function createRestrictedStorageProxy(pluginId: string, storage: StorageService): StorageService {
-  return new Proxy(storage, {
-    get(target, prop, receiver) {
-      if (prop === 'getConfig') {
-        return () => redactConfigForUntrusted(target.getConfig());
-      }
-      if (
-        prop === 'setConfig' ||
-        prop === 'updateConfig' ||
-        prop === 'exportSnapshot' ||
-        // registerStore() would let a plugin re-register "config" (or any store) with a
-        // permissive schema / an escaping relativePath and then write it via set().
-        prop === 'registerStore' ||
-        (typeof prop === 'string' && RESTRICTED_STORAGE_METHODS.has(prop))
-      ) {
-        return () => {
-          throw new PluginPermissionError(pluginId, `storage.${String(prop)}`);
-        };
-      }
-      if (prop === 'get' || prop === 'set' || prop === 'update') {
-        return (name: string, ...rest: unknown[]) => {
-          if (RESTRICTED_STORAGE_KEYS.has(name)) {
-            throw new PluginPermissionError(pluginId, `storage.${String(prop)}("${name}")`);
-          }
-          return (target as any)[prop](name, ...rest);
-        };
-      }
-      const val = Reflect.get(target, prop, receiver);
-      return typeof val === 'function' ? val.bind(target) : val;
-    },
-  });
-}
-
-function createRestrictedContext(
-  pluginId: string,
-  baseCtx: Context,
-  rootStorage: StorageService,
-): Context {
-  const storageProxy = createRestrictedStorageProxy(pluginId, rootStorage);
-
-  return new Proxy(baseCtx, {
-    get(target, prop, receiver) {
-      if (typeof prop === 'string') {
-        if (RESTRICTED_SERVICES.has(prop)) {
-          throw new PluginPermissionError(pluginId, `ctx.${prop}`);
-        }
-        if (prop === 'storage') {
-          return storageProxy;
-        }
-        if (prop === 'get') {
-          // ctx.get('storage') / ctx.get('access') used to return the real service,
-          // bypassing both the storage proxy and the restricted-service check.
-          return (name: string, strict?: boolean) => {
-            if (name === 'storage') return storageProxy;
-            if (RESTRICTED_SERVICES.has(name)) {
-              throw new PluginPermissionError(pluginId, `ctx.get("${name}")`);
-            }
-            return (target as unknown as { get(name: string, strict?: boolean): unknown }).get(name, strict);
-          };
-        }
-      }
-      const val = Reflect.get(target, prop, receiver);
-      return typeof val === 'function' ? val.bind(target) : val;
-    },
-  });
-}
 
 export class PluginManagerService extends Service {
   static provide = 'plugins';
@@ -160,10 +60,12 @@ export class PluginManagerService extends Service {
 
   public readonly pluginsDir: string;
   public readonly backupDir: string;
-  /** bot_data/plugin_integrity.json — the operator-visible pin of every plugin hash. */
+  /** `bot_data/plugin_integrity.json` — the operator-visible pin of every plugin hash. */
   public readonly integrityManifestPath: string;
   private readonly log;
   private readonly entries = new Map<string, ManagedPluginEntry>();
+  private readonly sandbox = new PluginSandbox();
+  private readonly verifier: PluginSubprocessVerifier;
 
   constructor(ctx: Context, config: PluginManagerConfig = {}) {
     super(ctx, 'plugins');
@@ -173,6 +75,7 @@ export class PluginManagerService extends Service {
       : ctx.storage.resolvePath('plugins');
     this.backupDir = ctx.storage.resolvePath('bot_data/.plugins_backup');
     this.integrityManifestPath = ctx.storage.resolvePath(PLUGIN_INTEGRITY_MANIFEST_PATH);
+    this.verifier = new PluginSubprocessVerifier(this.backupDir);
 
     ctx.effect(() => {
       return async () => {
@@ -199,6 +102,107 @@ export class PluginManagerService extends Service {
   public isTrusted(id: string): boolean {
     const trusted = this.ctx.storage.getConfig().plugins.trusted;
     return trusted.includes(id) || trusted.includes('*');
+  }
+
+  public isStrictIntegrity(): boolean {
+    const envVal = (process.env.PKH_PLUGINS_STRICT_INTEGRITY ?? '').trim().toLowerCase();
+    if (envVal === '1' || envVal === 'true' || envVal === 'yes' || envVal === 'on') return true;
+    if (envVal === '0' || envVal === 'false' || envVal === 'no' || envVal === 'off') return false;
+    return Boolean(this.ctx.storage.getConfig().plugins.strict_integrity);
+  }
+
+  /**
+   * Generates a ready-to-run OOP plugin file extending `BasePlugin` inside `pluginsDir`.
+   */
+  public scaffoldPlugin(rawName: string): { id: string; filePath: string } {
+    fs.mkdirSync(this.pluginsDir, { recursive: true });
+    const id = safePluginId(rawName);
+    const className =
+      id
+        .split(/[_-]+/)
+        .filter(Boolean)
+        .map((part) => part[0].toUpperCase() + part.slice(1))
+        .join('') + 'Plugin';
+    const filePath = path.join(this.pluginsDir, `${id}.mjs`);
+    if (fs.existsSync(filePath)) {
+      throw new Error(`Плагин «${id}» уже существует: ${filePath}`);
+    }
+    const template = `// Автономный OOP-плагин для PlayerOK Harness (работает из любой директории --data-dir).
+// Для TypeScript / workspace-плагинов можно также наследоваться от BasePlugin из '@pkh/core'.
+
+export const meta = {
+  id: ${JSON.stringify(id)},
+  name: ${JSON.stringify(className)},
+  version: '1.0.0',
+  description: 'Пользовательский OOP-плагин для PlayerOK Harness',
+};
+
+export default class ${className} {
+  static meta = meta;
+  static inject = ['storage', 'extensions'];
+
+  constructor(ctx, config = {}) {
+    this.ctx = ctx;
+    this.config = { greeting: 'Привет от плагина ${id}!', ...config };
+    this.log = ctx.logger('plugin.${id}');
+    this.onStart();
+  }
+
+  onStart() {
+    this.log.info('Плагин ${id} запущен');
+    const ext = this.ctx.get('extensions', false);
+    if (!ext) return;
+
+    // 1. Пользовательская чат-команда для покупателей
+    ext.registerChatCommand(this.ctx, {
+      pluginId: meta.id,
+      trigger: '!${id}',
+      description: 'Ответ от плагина ${id}',
+      handler: async ({ reply }) => {
+        await reply(this.config.greeting);
+      },
+    });
+
+    // 2. Виджет для веб-дашборда (/ и /api/widgets)
+    ext.registerWebWidget(this.ctx, {
+      pluginId: meta.id,
+      id: 'status',
+      title: '${className}',
+      render: () => ({
+        summary: this.config.greeting,
+        metrics: { status: 'active' },
+      }),
+    });
+
+    // 3. Кнопка действия в Telegram-панели («Расширения»)
+    ext.registerTelegramAction(this.ctx, {
+      pluginId: meta.id,
+      id: 'ping',
+      label: '🧩 ${className}: статус',
+      execute: () => '✅ Плагин ${id} активен: ' + this.config.greeting,
+    });
+  }
+}
+`;
+    fs.writeFileSync(filePath, template, 'utf8');
+    this.recordIntegrityHash(id, filePath);
+    return { id, filePath };
+  }
+
+  private detectIntegrityMismatch(
+    id: string,
+    entryFile: string,
+  ): { expected: string; actual: string } | null {
+    try {
+      const manifest = readPluginIntegrityManifest(this.integrityManifestPath);
+      const entry = manifest.plugins[id];
+      if (!entry) return null;
+      const digest = hashPluginFile(entryFile);
+      if (digest.sha256 === entry.sha256) return null;
+      return { expected: entry.sha256, actual: digest.sha256 };
+    } catch {
+      return null;
+    }
   }
 
   private loadPluginConfig(id: string, schema?: z.ZodType<any>): unknown {
@@ -253,35 +257,44 @@ export class PluginManagerService extends Service {
     return { ...record };
   }
 
-  private async importPluginFile(id: string, entryFile: string, bustCache = false): Promise<LoadedPluginRecord> {
+  private async importPluginFile(
+    id: string,
+    entryFile: string,
+    bustCache = false,
+  ): Promise<LoadedPluginRecord> {
     const disabled = this.ctx.storage.getDisabledModules();
     const url = pathToFileURL(entryFile).href + (bustCache ? `?t=${Date.now()}` : '');
 
     try {
       const mod = (await import(url)) as ExternalPluginModule;
+      const defaultMeta =
+        mod.default && typeof mod.default === 'function'
+          ? ((mod.default as unknown as { meta?: Partial<ExternalPluginMeta> }).meta ?? undefined)
+          : undefined;
+      const mergedMeta = mod.meta ?? defaultMeta;
+
       const component: Component | null =
         mod.default ??
         (typeof mod.apply === 'function'
           ? ({
-              name: mod.meta?.name ?? mod.name ?? id,
+              name: mergedMeta?.name ?? mod.name ?? id,
               inject: mod.inject,
-              // cordis awaits the returned value; the static Component type declares void.
               apply: (c: Context, cfg: unknown) => mod.apply!(c, cfg),
             } as unknown as Component)
           : null);
 
       if (!component) {
-        throw new Error('Plugin must export default component or apply(ctx) function');
+        throw new Error('Plugin must export default component/class or apply(ctx) function');
       }
 
       const meta: ExternalPluginMeta = {
         id,
-        name: mod.meta?.name ?? mod.name ?? id,
-        version: mod.meta?.version ?? '1.0.0',
-        description: mod.meta?.description ?? '',
-        authors: mod.meta?.authors ?? '',
-        links: mod.meta?.links ?? '',
-        prefix: mod.meta?.prefix ?? `[${id}]`,
+        name: mergedMeta?.name ?? mod.name ?? id,
+        version: mergedMeta?.version ?? '1.0.0',
+        description: mergedMeta?.description ?? '',
+        authors: mergedMeta?.authors ?? '',
+        links: mergedMeta?.links ?? '',
+        prefix: mergedMeta?.prefix ?? `[${id}]`,
       };
 
       const record: LoadedPluginRecord = {
@@ -353,24 +366,44 @@ export class PluginManagerService extends Service {
       }
 
       if (!entryFile || this.entries.has(id)) continue;
-      // First sighting of a file that was copied into plugins/ by hand: pin its hash
-      // so a later external edit is reported as a mismatch instead of silently
-      // becoming the new baseline.
       this.pinIntegrityBaseline(id, entryFile);
+
+      const mismatch = this.detectIntegrityMismatch(id, entryFile);
+      if (mismatch && this.isStrictIntegrity()) {
+        const short = (hash: string): string => `${hash.slice(0, 12)}…`;
+        const message = `Загрузка плагина «${id}» заблокирована (strict_integrity): sha256 ${short(mismatch.expected)} → ${short(mismatch.actual)}`;
+        const trace = [
+          `Целостность плагина «${id}» нарушена: хэш файла не совпадает с зафиксированным в манифесте.`,
+          `  файл:       ${entryFile}`,
+          `  ожидалось:  ${mismatch.expected}`,
+          `  фактически: ${mismatch.actual}`,
+          `  манифест:   ${this.integrityManifestPath}`,
+          'Режим strict_integrity активен — выполнение плагина заблокировано.',
+        ].join('\n');
+        this.log.error(message);
+        this.ctx.get('bootReport', false)?.addError(id, 'load', trace, message);
+        this.entries.set(id, {
+          record: {
+            id,
+            meta: { id, name: id, version: '—' },
+            enabled: false,
+            sourcePath: entryFile,
+            error: message,
+          },
+          component: null,
+          trusted: false,
+          fiber: null,
+        });
+        continue;
+      }
+
       await this.importPluginFile(id, entryFile);
     }
 
-    // Loud but non-blocking: a modified .mjs loaded above still runs, yet the operator
-    // sees it in the log and, with bootReport mounted, in the boot report.
     this.verifyPluginIntegrity();
-
     return this.list();
   }
 
-  /**
-   * Ensures every plugin listed in `config.plugins.required` was found, validated, and enabled.
-   * Throws an explicit diagnostic Error if any required plugin is missing or failed to start.
-   */
   public verifyRequiredPlugins(): void {
     const required = this.ctx.storage.getConfig().plugins.required;
     const problems: string[] = [];
@@ -391,68 +424,10 @@ export class PluginManagerService extends Service {
     }
   }
 
-  public async checkPluginFile(filePath: string, timeoutMs = 15_000): Promise<PluginCheckResult> {
-    const id = safePluginId(filePath);
-    const hasBackup = fs.existsSync(path.join(this.backupDir, `${id}.mjs`));
-    const fileUrl = pathToFileURL(path.resolve(filePath)).href;
-
-    const script = `
-      const mod = await import(${JSON.stringify(fileUrl)});
-      const ok = Boolean(mod.default || typeof mod.apply === 'function');
-      if (!ok) {
-        console.error('Plugin must export default component or apply(ctx) function');
-        process.exit(1);
-      }
-      process.exit(0);
-    `;
-
-    return new Promise((resolve) => {
-      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-      let stderr = '';
-      let settled = false;
-
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        child.kill('SIGKILL');
-        resolve({ id, status: 'timeout', trace: `Проверка превысила таймаут ${timeoutMs}мс`, hasBackup });
-      }, timeoutMs);
-
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-
-      child.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve({ id, status: 'error', trace: err.message, hasBackup });
-      });
-
-      child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (code === 0) {
-          resolve({ id, status: 'ok', hasBackup });
-        } else {
-          resolve({ id, status: 'error', trace: stderr.trim().slice(-2000), hasBackup });
-        }
-      });
-    });
+  public checkPluginFile(filePath: string, timeoutMs = 15_000): Promise<PluginCheckResult> {
+    return this.verifier.verify(filePath, timeoutMs);
   }
 
-  /**
-   * Recomputes the sha256 of every plugin file on disk and compares it with the pin
-   * recorded in bot_data/plugin_integrity.json.
-   *
-   * A mismatch does NOT block loading — a plugin the operator patched by hand keeps
-   * running — but it is logged as a warning and pushed into the boot report under the
-   * plugin id with stage 'load': a modified .mjs is exactly what an operator must see.
-   */
   public verifyPluginIntegrity(): PluginIntegrityResult[] {
     let results: PluginIntegrityResult[];
     try {
@@ -496,21 +471,22 @@ export class PluginManagerService extends Service {
     return results;
   }
 
-  /** Pins a file only when the plugin has no pin yet (first discovery on disk). */
   private pinIntegrityBaseline(id: string, filePath: string): void {
-    this.safeIntegrityWrite(id, () => baselinePluginIntegrity(this.integrityManifestPath, id, filePath));
+    this.safeIntegrityWrite(id, () =>
+      baselinePluginIntegrity(this.integrityManifestPath, id, filePath),
+    );
   }
 
-  /** Re-pins a file after an install or a rollback put known content on disk. */
   private recordIntegrityHash(id: string, filePath: string): void {
-    this.safeIntegrityWrite(id, () => recordPluginIntegrity(this.integrityManifestPath, id, filePath));
+    this.safeIntegrityWrite(id, () =>
+      recordPluginIntegrity(this.integrityManifestPath, id, filePath),
+    );
   }
 
   private forgetIntegrityHash(id: string): void {
     this.safeIntegrityWrite(id, () => forgetPluginIntegrity(this.integrityManifestPath, id));
   }
 
-  /** The manifest must never break an install: a failed write is a warning, not a throw. */
   private safeIntegrityWrite(id: string, action: () => unknown): void {
     try {
       action();
@@ -555,7 +531,6 @@ export class PluginManagerService extends Service {
     if (check.status !== 'ok') {
       if (existed && fs.existsSync(backupPath)) {
         fs.copyFileSync(backupPath, destPath);
-        // The rejected content never becomes a baseline: pin the restored bytes.
         this.recordIntegrityHash(id, destPath);
         await this.importPluginFile(id, destPath, true);
       } else {
@@ -569,8 +544,6 @@ export class PluginManagerService extends Service {
       fs.rmSync(backupPath, { force: true });
     }
 
-    // Only a file that passed the subprocess check and is now the live install may
-    // (re)define the expected hash; a hand edit on disk never does.
     this.recordIntegrityHash(id, destPath);
     this.setPersistedDisabled(id, false);
     const record = await this.importPluginFile(id, destPath, true);
@@ -586,7 +559,6 @@ export class PluginManagerService extends Service {
     this.forgetIntegrityHash(id);
     this.setPersistedDisabled(id, false);
 
-    // `id` comes from settings/UI callbacks; never let it escape pluginsDir.
     const candidates = [
       path.join(this.pluginsDir, `${id}.mjs`),
       path.join(this.pluginsDir, `${id}.js`),
@@ -608,18 +580,18 @@ export class PluginManagerService extends Service {
 
   private wrapWithPermissions(id: string, component: Component, trusted: boolean): Component {
     if (trusted) return component;
-    const raw = component as Component.Object & Component.Function & { inject?: string[]; name?: string };
+    const raw = component as Component.Object &
+      Component.Function & { inject?: string[]; name?: string };
     const rootStorage = this.ctx.storage;
     return {
       name: raw.name ?? id,
       inject: raw.inject,
       apply: (childCtx: Context, cfg: unknown) => {
-        const restrictedCtx = createRestrictedContext(id, childCtx, rootStorage);
+        const restrictedCtx = this.sandbox.createRestrictedContext(id, childCtx, rootStorage);
         if (isClassComponent(component)) {
-          // Service subclasses cannot be invoked without the new operator; calling one
-          // threw a bare TypeError, so every untrusted class component was dead on arrival.
           const Ctor = component as unknown as new (ctx: Context, cfg: unknown) => unknown;
-          return new Ctor(restrictedCtx, cfg);
+          new Ctor(restrictedCtx, cfg);
+          return;
         }
         if (typeof component === 'function') {
           return (component as (ctx: Context, cfg: unknown) => unknown)(restrictedCtx, cfg);
@@ -636,7 +608,11 @@ export class PluginManagerService extends Service {
 
     try {
       const validatedConfig = this.loadPluginConfig(id, entry.configSchema);
-      const wrapped = this.wrapWithPermissions(id, entry.component, entry.trusted || this.isTrusted(id));
+      const wrapped = this.wrapWithPermissions(
+        id,
+        entry.component,
+        entry.trusted || this.isTrusted(id),
+      );
       const fiber = this.ctx.use(wrapped, validatedConfig);
       await fiber;
       entry.fiber = fiber;

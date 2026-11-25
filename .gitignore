@@ -5,6 +5,12 @@ dist/
 /bot_settings/
 /bot_data/
 /plugins/
+/profiles/
+/backups/
+/coverage/
+settings.yaml
+.credentials.yaml
+*.credentials.yaml
 .env
 *.bak
 .DS_Store

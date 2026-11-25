@@ -172,11 +172,29 @@ export const BotConfigSchema = z.object({
   }).default({ auto_update: true, notify: true }),
   logs: z.object({
     max_file_size: z.number().positive().default(512),
-  }).default({ max_file_size: 512 }),
+    format: z.enum(['text', 'json']).default('text'),
+  }).default({ max_file_size: 512, format: 'text' }),
+  storage: z.object({
+    backend: z.enum(['json', 'sqlite']).default('json'),
+  }).default({ backend: 'json' }),
   plugins: z.object({
     trusted: z.array(z.string()).default([]),
     required: z.array(z.string()).default([]),
-  }).default({ trusted: [], required: [] }),
+    strict_integrity: z.boolean().default(false),
+  }).default({ trusted: [], required: [], strict_integrity: false }),
+  web: z.object({
+    enabled: z.boolean().default(false),
+    host: z.string().default('127.0.0.1'),
+    port: z.number().int().min(0).max(65535).default(8787),
+    token: z.string().default(''),
+    secure_cookie: z.boolean().default(false),
+  }).default({
+    enabled: false,
+    host: '127.0.0.1',
+    port: 8787,
+    token: '',
+    secure_cookie: false,
+  }),
 });
 
 export type BotConfig = z.infer<typeof BotConfigSchema>;
@@ -394,10 +412,22 @@ export const DEFAULT_CONFIG: BotConfig = {
   },
   logs: {
     max_file_size: 512,
+    format: 'text',
+  },
+  storage: {
+    backend: 'json',
   },
   plugins: {
     trusted: [],
     required: [],
+    strict_integrity: false,
+  },
+  web: {
+    enabled: false,
+    host: '127.0.0.1',
+    port: 8787,
+    token: '',
+    secure_cookie: false,
   },
 };
 

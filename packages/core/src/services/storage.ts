@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { Context, Service } from 'cordis';
 import { z } from 'zod';
 import {
@@ -37,9 +36,34 @@ import {
   type OwnerLink,
 } from '../schemas/settings.js';
 import { rebindInObject } from '../utils/bindings.js';
+import {
+  stripEnvOwnedFromConfig,
+  stripSecretsFromConfig,
+  YamlConfigManager,
+} from '../config/yaml-config-manager.js';
+import {
+  JsonStoreRepository,
+  readJsonSafe,
+  writeJsonAtomic,
+  type StoreCacheMetrics,
+} from '../storage/json-store-repository.js';
+import {
+  IdempotencyLedger,
+  pruneIdempotencyMarkers,
+} from '../storage/idempotency-ledger.js';
+import {
+  SqliteKeyValueBackend,
+  type SqliteMigrationReport,
+} from '../storage/sqlite-backend.js';
+
+export { pruneIdempotencyMarkers, readJsonSafe, writeJsonAtomic };
 
 export interface StorageConfig {
   baseDir: string;
+  /** Optional profile name loaded from `<baseDir>/profiles/<profile>/pkh.patch.yaml`. */
+  profile?: string;
+  /** Override storage backend (`'json'` | `'sqlite'`). Defaults to `settings.yaml` (`storage.backend`). */
+  backend?: 'json' | 'sqlite';
 }
 
 export interface StoreSpec<T> {
@@ -51,164 +75,7 @@ export interface StoreSpec<T> {
   exportable: boolean;
 }
 
-interface StoreCacheEntry {
-  mtimeNs: bigint;
-  size: bigint;
-  revision: number;
-  value: unknown;
-}
-
 const clone = <T>(value: T): T => structuredClone(value);
-
-function deepMergeWithDefaults<T>(current: unknown, defaults: T): T {
-  if (
-    defaults === null ||
-    typeof defaults !== 'object' ||
-    Array.isArray(defaults)
-  ) {
-    return (typeof current === typeof defaults ? current : clone(defaults)) as T;
-  }
-  const result: Record<string, unknown> =
-    current && typeof current === 'object' && !Array.isArray(current)
-      ? { ...(current as Record<string, unknown>) }
-      : {};
-  for (const [key, defVal] of Object.entries(defaults as Record<string, unknown>)) {
-    if (!(key in result) || result[key] === undefined) {
-      result[key] = clone(defVal);
-    } else if (
-      defVal !== null &&
-      typeof defVal === 'object' &&
-      !Array.isArray(defVal) &&
-      result[key] !== null &&
-      typeof result[key] === 'object' &&
-      !Array.isArray(result[key])
-    ) {
-      result[key] = deepMergeWithDefaults(result[key], defVal);
-    } else if (typeof result[key] !== typeof defVal && typeof defVal !== 'undefined') {
-      // Preserve string|number union for chat_id while restoring genuinely mismatched primitives
-      if (!(key === 'chat_id' && (typeof result[key] === 'string' || typeof result[key] === 'number'))) {
-        result[key] = clone(defVal);
-      }
-    }
-  }
-  return result as T;
-}
-
-export function writeJsonAtomic(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
-  );
-  const serialized = `${JSON.stringify(data, null, 2)}\n`;
-  const fd = fs.openSync(tmpPath, 'w', 0o600);
-  try {
-    fs.writeFileSync(fd, serialized, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmpPath, filePath);
-}
-
-export function readJsonSafe<T>(
-  filePath: string,
-  schema: z.ZodType<T>,
-  defaultValue: () => T,
-  restoreMissing: boolean,
-  onRecover?: (reason: string) => void,
-): T {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-
-  if (fs.existsSync(filePath)) {
-    try {
-      const rawText = fs.readFileSync(filePath, 'utf8');
-      const parsedJson = JSON.parse(rawText);
-      const candidate = restoreMissing
-        ? deepMergeWithDefaults(parsedJson, defaultValue())
-        : parsedJson;
-      const result = schema.safeParse(candidate);
-      if (result.success) {
-        if (restoreMissing && JSON.stringify(parsedJson) !== JSON.stringify(result.data)) {
-          writeJsonAtomic(filePath, result.data);
-        }
-        return result.data;
-      }
-      const firstIssue = result.error.issues[0];
-      onRecover?.(
-        `схема не совпала: ${firstIssue ? `${firstIssue.path.join('.') || '<root>'}: ${firstIssue.message}` : 'unknown'}`, 
-      );
-    } catch (err) {
-      onRecover?.(`некорректный JSON: ${err instanceof Error ? err.message : String(err)}`);
-      // Fall through to backup & restore
-    }
-
-    // Corrupt file: preserve .bak so user data is never silently lost
-    try {
-      fs.copyFileSync(filePath, `${filePath}.bak`);
-    } catch {
-      // ignore backup failure
-    }
-  }
-
-  const fallback = defaultValue();
-  writeJsonAtomic(filePath, fallback);
-  return fallback;
-}
-
-/**
- * A settings screen commonly does `const cfg = getConfig(); ...; setConfig(cfg)`.
- * getConfig() returns the *effective* config with PKH_* overrides applied, so writing
- * it back would copy environment secrets into config.json on disk. Any field whose
- * value still equals the environment override is replaced by the empty string.
- */
-function stripEnvSecrets(cfg: BotConfig): BotConfig {
-  const env = process.env;
-  const next = structuredClone(cfg);
-  if (env.PKH_TELEGRAM_TOKEN && next.telegram.api.token === env.PKH_TELEGRAM_TOKEN) {
-    next.telegram.api.token = '';
-  }
-  if (env.PKH_PLAYEROK_COOKIES && next.playerok.api.cookies === env.PKH_PLAYEROK_COOKIES) {
-    next.playerok.api.cookies = '';
-  }
-  if (env.PKH_TELEGRAM_PROXY && next.telegram.api.proxy === env.PKH_TELEGRAM_PROXY) {
-    next.telegram.api.proxy = '';
-  }
-  if (env.PKH_PLAYEROK_PROXY && next.playerok.api.proxy === env.PKH_PLAYEROK_PROXY) {
-    next.playerok.api.proxy = '';
-  }
-  if (env.PKH_PLAYEROK_USER_AGENT && next.playerok.api.user_agent === env.PKH_PLAYEROK_USER_AGENT) {
-    next.playerok.api.user_agent = '';
-  }
-  return next;
-}
-
-const IDEMPOTENCY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const IDEMPOTENCY_MAX_ENTRIES = 5000;
-
-/**
- * Keeps the double-delivery guards long enough to outlive any catch-up window
- * (30 days), instead of dropping the oldest *inserted* marker by count — which
- * could evict a recent deal and let a replayed NEW_DEAL deliver goods twice.
- */
-export function pruneIdempotencyMarkers(map: Record<string, string>, now = Date.now()): void {
-  for (const [dealId, iso] of Object.entries(map)) {
-    const ts = Date.parse(iso);
-    if (Number.isNaN(ts) || now - ts > IDEMPOTENCY_TTL_MS) {
-      delete map[dealId];
-    }
-  }
-
-  const keys = Object.keys(map);
-  if (keys.length <= IDEMPOTENCY_MAX_ENTRIES) return;
-
-  keys.sort((a, b) => (Date.parse(map[a]) || 0) - (Date.parse(map[b]) || 0));
-  for (const dealId of keys.slice(0, keys.length - IDEMPOTENCY_MAX_ENTRIES)) {
-    delete map[dealId];
-  }
-}
 
 export const BINDING_STORE_NAMES = [
   'auto_deliveries',
@@ -222,24 +89,102 @@ export class StorageService extends Service {
   static provide = 'storage';
 
   public readonly baseDir: string;
+  /** Layered YAML configuration manager (`settings.yaml` + `.credentials.yaml` + `profiles/`). */
+  public readonly configManager: YamlConfigManager;
+  /** Parsed-store cache metrics (shared with `JsonStoreRepository`). */
+  public readonly storeCache: StoreCacheMetrics;
+
+  private readonly jsonRepo = new JsonStoreRepository();
+  private readonly idempotency: IdempotencyLedger;
   private readonly specs: Map<string, StoreSpec<unknown>> = new Map();
   private readonly queues: Map<string, Promise<unknown>> = new Map();
   private readonly recoveredStores = new Set<string>();
-
-  /**
-   * Parsed-store cache: getConfig()/getMessages() run on every menu keystroke and each
-   * call used to JSON.parse the file again. An entry stays valid while the file's
-   * nanosecond mtime, its byte size and the in-process revision counter all match —
-   * so a set() is visible on the very next read and an external edit is picked up.
-   */
-  public readonly storeCache = { hits: 0, misses: 0, writes: 0 };
-  private readonly cache = new Map<string, StoreCacheEntry>();
-  private readonly revisions = new Map<string, number>();
+  private readonly configCache = {
+    mtimeNs: 0n,
+    size: 0n,
+    revision: -1,
+    hasValue: false,
+    value: null as BotConfig | null,
+  };
+  private configRevision = 0;
+  private sqlite: SqliteKeyValueBackend | null = null;
+  private backendType: 'json' | 'sqlite' = 'json';
 
   constructor(ctx: Context, config: StorageConfig) {
     super(ctx, 'storage');
     this.baseDir = path.resolve(config.baseDir);
+    this.configManager = new YamlConfigManager(this.baseDir, config.profile);
+    this.storeCache = this.jsonRepo.cacheMetrics;
+    this.idempotency = new IdempotencyLedger({
+      getIdempotencyStore: () => this.get<IdempotencyStore>('idempotency'),
+      updateIdempotencyStore: (updater) => this.update<IdempotencyStore>('idempotency', updater),
+    });
+
     this.registerBuiltInStores();
+
+    const envBackend = process.env.PKH_STORAGE_BACKEND;
+    const configuredBackend: 'json' | 'sqlite' =
+      config.backend ??
+      (envBackend === 'sqlite' || envBackend === 'json'
+        ? envBackend
+        : this.configManager.isConfigured()
+          ? this.configManager.load({ includeEnv: false }).storage.backend
+          : 'json');
+
+    if (configuredBackend === 'sqlite') {
+      this.enableSqliteBackend();
+    }
+
+    ctx.effect(() => {
+      return () => {
+        this.sqlite?.close();
+        this.sqlite = null;
+      };
+    }, 'storage:sqliteClose');
+  }
+
+  public getBackendType(): 'json' | 'sqlite' {
+    return this.backendType;
+  }
+
+  public getSqlitePath(): string {
+    return this.resolvePath('bot_data/playerok.sqlite');
+  }
+
+  public enableSqliteBackend(): SqliteKeyValueBackend {
+    if (!this.sqlite) {
+      this.sqlite = new SqliteKeyValueBackend(this.getSqlitePath());
+      this.backendType = 'sqlite';
+      // One-time import of existing JSON files when switching to SQLite WAL
+      this.migrateJsonToSqlite(false);
+    }
+    return this.sqlite;
+  }
+
+  public migrateJsonToSqlite(overwrite = false): SqliteMigrationReport {
+    const db = this.sqlite ?? new SqliteKeyValueBackend(this.getSqlitePath());
+    const shouldClose = !this.sqlite;
+    try {
+      const entries: Array<{ name: string; filePath: string }> = [];
+      for (const [name, spec] of this.specs.entries()) {
+        if (name === 'config') continue;
+        entries.push({ name, filePath: this.resolvePath(spec.relativePath) });
+      }
+      return db.importJsonStores(entries, overwrite);
+    } finally {
+      if (shouldClose) db.close();
+    }
+  }
+
+  /**
+   * Executes a synchronous unit of work inside a SQLite ACID transaction when the SQLite
+   * backend is enabled, or runs directly in JSON mode.
+   */
+  public runTransaction<R>(fn: () => R): R {
+    if (this.sqlite) {
+      return this.sqlite.runTransaction(fn);
+    }
+    return fn();
   }
 
   /**
@@ -267,7 +212,6 @@ export class StorageService extends Service {
   }
 
   private registerBuiltInStores(): void {
-    // Settings (bot_settings/)
     this.registerStore<BotConfig>({
       name: 'config',
       relativePath: 'bot_settings/config.json',
@@ -348,8 +292,6 @@ export class StorageService extends Service {
       restoreMissing: true,
       exportable: true,
     });
-
-    // Runtime data (bot_data/)
     this.registerStore<string[]>({
       name: 'initialized_users',
       relativePath: 'bot_data/initialized_users.json',
@@ -382,8 +324,6 @@ export class StorageService extends Service {
       restoreMissing: false,
       exportable: true,
     });
-
-    // System data (not exported in config backups)
     this.registerStore<BootMarker>({
       name: 'boot_marker',
       relativePath: 'bot_data/boot_marker.json',
@@ -440,9 +380,16 @@ export class StorageService extends Service {
   }
 
   public getStorePath(name: string): string {
+    if (name === 'config') return this.configManager.settingsPath;
     const spec = this.specs.get(name);
     if (!spec) throw new Error(`Unknown storage key: ${name}`);
     return this.resolvePath(spec.relativePath);
+  }
+
+  public invalidateConfigCache(): void {
+    this.configCache.hasValue = false;
+    this.configCache.value = null;
+    this.configRevision += 1;
   }
 
   private statSignature(filePath: string): { mtimeNs: bigint; size: bigint } | null {
@@ -454,43 +401,68 @@ export class StorageService extends Service {
     }
   }
 
-  private rememberParsed(name: string, filePath: string, value: unknown): void {
-    const signature = this.statSignature(filePath);
-    if (!signature) {
-      this.cache.delete(name);
-      return;
-    }
-    this.cache.set(name, {
-      mtimeNs: signature.mtimeNs,
-      size: signature.size,
-      revision: this.revisions.get(name) ?? 0,
-      value,
-    });
+  private configFilesSignature(): { mtimeNs: bigint; size: bigint } | null {
+    const s = this.statSignature(this.configManager.settingsPath);
+    if (!s) return null;
+    const c = this.statSignature(this.configManager.credentials.filePath);
+    const p = this.configManager.activeProfile
+      ? this.statSignature(this.configManager.profiles.getPatchPath(this.configManager.activeProfile))
+      : null;
+    return {
+      mtimeNs: s.mtimeNs ^ (c?.mtimeNs ?? 0n) ^ (p?.mtimeNs ?? 0n),
+      size: s.size + (c?.size ?? 0n) + (p?.size ?? 0n),
+    };
   }
 
   public get<T>(name: string): T {
+    if (name === 'config') {
+      const signature = this.configFilesSignature();
+      if (
+        this.configCache.hasValue &&
+        signature &&
+        this.configCache.revision === this.configRevision &&
+        this.configCache.mtimeNs === signature.mtimeNs &&
+        this.configCache.size === signature.size
+      ) {
+        this.storeCache.hits += 1;
+        return clone(this.configCache.value) as unknown as T;
+      }
+      this.storeCache.misses += 1;
+      const loaded = this.configManager.load({
+        includeEnv: false,
+        onRecover: (reason) => this.reportRecovery('config', reason),
+      });
+      const finalSig = this.configFilesSignature();
+      if (finalSig) {
+        this.configCache.mtimeNs = finalSig.mtimeNs;
+        this.configCache.size = finalSig.size;
+        this.configCache.revision = this.configRevision;
+        this.configCache.hasValue = true;
+        this.configCache.value = clone(loaded);
+      }
+      return loaded as unknown as T;
+    }
+
     const spec = this.specs.get(name);
     if (!spec) throw new Error(`Unknown storage key: ${name}`);
 
-    const filePath = this.resolvePath(spec.relativePath);
-    const revision = this.revisions.get(name) ?? 0;
-    const cached = this.cache.get(name);
-    const signature = this.statSignature(filePath);
-
-    if (
-      cached &&
-      signature &&
-      cached.revision === revision &&
-      cached.mtimeNs === signature.mtimeNs &&
-      cached.size === signature.size
-    ) {
-      this.storeCache.hits += 1;
-      // Callers mutate what they get back (update(), rebindItem(), getConfig()+setConfig),
-      // so a cached object is never handed out by reference.
-      return clone(cached.value) as T;
+    if (this.sqlite) {
+      const raw = this.sqlite.get<unknown>(name);
+      if (raw !== undefined) {
+        const res = (spec.schema as z.ZodType<T>).safeParse(raw);
+        if (res.success) return clone(res.data);
+        this.reportRecovery(name, 'схема в SQLite не совпала');
+      }
+      const fallback = spec.defaultValue() as T;
+      this.sqlite.set(name, fallback);
+      return clone(fallback);
     }
 
-    this.storeCache.misses += 1;
+    const filePath = this.resolvePath(spec.relativePath);
+    const cached = this.jsonRepo.readCached<T>(name, filePath);
+    if (cached !== undefined) return cached;
+
+    this.jsonRepo.recordMiss();
     const parsed = readJsonSafe(
       filePath,
       spec.schema as z.ZodType<T>,
@@ -498,38 +470,51 @@ export class StorageService extends Service {
       spec.restoreMissing,
       (reason) => this.reportRecovery(name, reason),
     );
-    // Re-stat after the read: readJsonSafe rewrites the file for corrupt or
-    // restoreMissing stores, so the signature must be taken from the final bytes.
-    this.rememberParsed(name, filePath, clone(parsed));
+    this.jsonRepo.remember(name, filePath, clone(parsed));
     return parsed;
   }
 
-  /**
-   * A corrupt or schema-mismatched store used to be replaced with defaults silently:
-   * the operator saw empty settings and no explanation. Report the first recovery per
-   * store to the log and to the boot report (the .bak copy still holds the old file).
-   */
   private reportRecovery(storeName: string, reason: string): void {
     if (this.recoveredStores.has(storeName)) return;
     this.recoveredStores.add(storeName);
     this.ctx
       .logger('storage')
-      .warn(`Хранилище «${storeName}» восстановлено значениями по умолчанию (${reason}); старая копия — ${storeName}.bak`);
+      .warn(
+        `Хранилище «${storeName}» восстановлено значениями по умолчанию (${reason}); старая копия — ${storeName}.bak`,
+      );
     this.ctx.get('bootReport', false)?.addError(storeName, 'recover', reason);
   }
 
   public set<T>(name: string, value: T): T {
+    if (name === 'config') {
+      const saved = this.configManager.save(stripEnvOwnedFromConfig(value as BotConfig));
+      this.configRevision += 1;
+      this.storeCache.writes += 1;
+      const sig = this.configFilesSignature();
+      if (sig) {
+        this.configCache.mtimeNs = sig.mtimeNs;
+        this.configCache.size = sig.size;
+        this.configCache.revision = this.configRevision;
+        this.configCache.hasValue = true;
+        this.configCache.value = clone(saved);
+      }
+      return saved as unknown as T;
+    }
+
     const spec = this.specs.get(name);
     if (!spec) throw new Error(`Unknown storage key: ${name}`);
-    const safeValue = name === 'config' ? (stripEnvSecrets(value as BotConfig) as unknown as T) : value;
-    const parsed = (spec.schema as z.ZodType<T>).parse(safeValue);
+    const parsed = (spec.schema as z.ZodType<T>).parse(value);
+
+    if (this.sqlite) {
+      this.sqlite.set(name, parsed);
+      this.storeCache.writes += 1;
+      return clone(parsed);
+    }
+
     const filePath = this.resolvePath(spec.relativePath);
     writeJsonAtomic(filePath, parsed);
-    // mtime/size change on every write; the revision counter additionally covers
-    // rewriting identical bytes on a filesystem with a coarse mtime.
-    this.revisions.set(name, (this.revisions.get(name) ?? 0) + 1);
-    this.storeCache.writes += 1;
-    this.rememberParsed(name, filePath, clone(parsed));
+    this.jsonRepo.bumpWrite(name);
+    this.jsonRepo.remember(name, filePath, clone(parsed));
     return parsed;
   }
 
@@ -539,71 +524,25 @@ export class StorageService extends Service {
     return this.set<T>(name, next === undefined ? current : next);
   }
 
-  // Typed convenience accessors (with environment variable secret overrides).
-  //
-  // The overrides are applied to a *copy*: the previous version mutated the parsed
-  // object, so any caller that handed that object back to setConfig() persisted the
-  // environment secrets into config.json.
   public getConfig(): BotConfig {
     const stored = this.get<BotConfig>('config');
-    const env = process.env;
-    const overrides = {
-      token: env.PKH_TELEGRAM_TOKEN,
-      apiUrl: env.PKH_TELEGRAM_API_URL,
-      tgProxy: env.PKH_TELEGRAM_PROXY,
-      cookies: env.PKH_PLAYEROK_COOKIES,
-      pokeProxy: env.PKH_PLAYEROK_PROXY,
-      userAgent: env.PKH_PLAYEROK_USER_AGENT,
-    };
-    if (Object.values(overrides).every((value) => !value)) {
-      return stored;
-    }
-
-    return {
-      ...stored,
-      telegram: {
-        ...stored.telegram,
-        api: {
-          ...stored.telegram.api,
-          token: overrides.token || stored.telegram.api.token,
-          custom_api_url: overrides.apiUrl || stored.telegram.api.custom_api_url,
-          proxy: overrides.tgProxy || stored.telegram.api.proxy,
-        },
-      },
-      playerok: {
-        ...stored.playerok,
-        api: {
-          ...stored.playerok.api,
-          cookies: overrides.cookies || stored.playerok.api.cookies,
-          proxy: overrides.pokeProxy || stored.playerok.api.proxy,
-          user_agent: overrides.userAgent || stored.playerok.api.user_agent,
-        },
-      },
-    };
+    return this.configManager.applyEnvOverrides(stored);
   }
 
   public isDealDelivered(dealId: string): boolean {
-    const store = this.get<IdempotencyStore>('idempotency');
-    return Boolean(store.delivered_deals[dealId]);
+    return this.idempotency.isDealDelivered(dealId);
   }
 
   public markDealDelivered(dealId: string): void {
-    this.update<IdempotencyStore>('idempotency', (store) => {
-      store.delivered_deals[dealId] = new Date().toISOString();
-      pruneIdempotencyMarkers(store.delivered_deals);
-    });
+    this.idempotency.markDealDelivered(dealId);
   }
 
   public isDealCompleted(dealId: string): boolean {
-    const store = this.get<IdempotencyStore>('idempotency');
-    return Boolean(store.completed_deals[dealId]);
+    return this.idempotency.isDealCompleted(dealId);
   }
 
   public markDealCompleted(dealId: string): void {
-    this.update<IdempotencyStore>('idempotency', (store) => {
-      store.completed_deals[dealId] = new Date().toISOString();
-      pruneIdempotencyMarkers(store.completed_deals);
-    });
+    this.idempotency.markDealCompleted(dealId);
   }
 
   public setConfig(config: BotConfig): BotConfig {
@@ -666,9 +605,6 @@ export class StorageService extends Service {
     return this.get<string[]>('disabled_modules');
   }
 
-  /**
-   * Rebinds an item across all binding settings stores after item recreation.
-   */
   public rebindItem(oldId: string, next: BoundItem): number {
     if (!oldId || !next.id || oldId === next.id) return 0;
     let total = 0;
@@ -683,14 +619,12 @@ export class StorageService extends Service {
     return total;
   }
 
-  /**
-   * Exports all user-facing settings & data into a single JSON snapshot.
-   */
   public exportSnapshot(): Record<string, unknown> {
     const snapshot: Record<string, unknown> = {};
     for (const [name, spec] of this.specs.entries()) {
       if (!spec.exportable) continue;
-      snapshot[name] = this.get(name);
+      snapshot[name] =
+        name === 'config' ? stripSecretsFromConfig(this.get<BotConfig>('config')) : this.get(name);
     }
     return snapshot;
   }

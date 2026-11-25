@@ -8,14 +8,18 @@ import type {
   SellerCallPayload,
   SetupProblem,
 } from './types/models.js';
+import type { BotConfig } from './schemas/settings.js';
 import type { StorageService } from './services/storage.js';
 import type { LogSinkService } from './services/log-sink.js';
 import type { LockService } from './services/lock.js';
 import type { AccessService } from './services/access.js';
+import type { AuditService } from './services/audit.js';
 import type { BlacklistService } from './services/blacklist.js';
+import type { ExtensionRegistryService } from './services/extensions.js';
 import type { PluginManagerService } from './services/plugin-manager.js';
 import type { BootReportService } from './services/boot-report.js';
 import type { UpdaterService } from './services/updater.js';
+import type { SchedulerService } from './services/scheduler.js';
 
 export interface PlayerokCoreEvents {
   // Bot lifecycle
@@ -25,6 +29,7 @@ export interface PlayerokCoreEvents {
   'bot/setup-mode'(problem: SetupProblem): void | Promise<void>;
   'bot/module-enabled'(record: LoadedPluginRecord): void | Promise<void>;
   'bot/module-disabled'(record: LoadedPluginRecord): void | Promise<void>;
+  'config/reloaded'(info: { changedFile: string; config: BotConfig }): void | Promise<void>;
   'update/available'(release: GitHubRelease): void | Promise<void>;
 
   // PlayerOK events (1:1 with EventTypes)
@@ -91,10 +96,13 @@ declare module 'cordis' {
     logSink: LogSinkService;
     lock: LockService;
     access: AccessService;
+    audit: AuditService;
     blacklist: BlacklistService;
+    extensions: ExtensionRegistryService;
     plugins: PluginManagerService;
     bootReport: BootReportService;
     updater: UpdaterService;
+    scheduler: SchedulerService;
   }
 
   interface Events extends PlayerokCoreEvents {}

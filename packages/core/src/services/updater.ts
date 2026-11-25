@@ -1,5 +1,33 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { Context, Service } from 'cordis';
 import type { GitHubRelease } from '../types/models.js';
+
+export function verifyArtifactChecksum(
+  input: Buffer | string,
+  expectedSha256: string,
+): { ok: boolean; expected: string; actual: string } {
+  const buf = typeof input === 'string' ? fs.readFileSync(input) : input;
+  const actual = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+  const expected = expectedSha256.trim().toLowerCase();
+  const a = Buffer.from(actual, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+  return { ok, expected, actual };
+}
+
+export function parseSha256Sums(text: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (match) {
+      map.set(match[2].trim(), match[1].toLowerCase());
+    }
+  }
+  return map;
+}
 
 export interface UpdaterConfig {
   repo?: string;
