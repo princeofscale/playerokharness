@@ -59,7 +59,7 @@ async function executeStart(args: {
 
   const dryRun = Boolean(args['dry-run'] || args.simulate);
   const simulate = Boolean(args.simulate);
-  const enableTelegram = !args['no-telegram'] && !simulate;
+  const enableTelegram = args['no-telegram'] || simulate ? false : undefined;
 
   const webPortRaw = args['web-port'] !== undefined ? Number(args['web-port']) : undefined;
   if (

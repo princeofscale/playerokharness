@@ -21,6 +21,13 @@ import {
 import { MockPlayerokTransport, PlayerokService } from '@pkh/adapter';
 import { RetryQueueService } from '@pkh/plugin-retry-queue';
 import { WebDashboardService } from '@pkh/plugin-web';
+import {
+  buildDoctorReport,
+  createApplication,
+  inspectCookieString,
+  SetupConnectionTester,
+  WebSetupServer,
+} from '@pkh/app';
 import { InputStateStore } from '../packages/plugin-telegram/src/fsm.js';
 import { TelegramSetupWizardController } from '../packages/plugin-telegram/src/handlers/setup-wizard.js';
 
@@ -256,7 +263,137 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
     expect(addRule.status).toBe(200);
     expect(ctx.storage.getAutoDeliveries()[0]?.goods).toEqual(['K1', 'K2']);
 
+    // /assets/motion.js serves local motion.dev bundle
+    const motionResp = await fetch(`${baseUrl}/assets/motion.js`);
+    expect(motionResp.status).toBe(200);
+    expect(motionResp.headers.get('content-type')).toContain('javascript');
+    expect((await motionResp.text()).length).toBeGreaterThan(5000);
+
+    // telegram_enabled toggle works cleanly from Web Admin Panel
+    expect(ctx.storage.getConfig().telegram.enabled).toBe(true);
+    const toggleTg = await fetch(`${baseUrl}/api/admin/settings/toggle?token=adm-tok`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-pkh-csrf': csrf },
+      body: JSON.stringify({ key: 'telegram_enabled' }),
+    });
+    expect(toggleTg.status).toBe(200);
+    expect(ctx.storage.getConfig().telegram.enabled).toBe(false);
+
     await ctx.fiber.dispose();
+  });
+
+  it('supports Web Setup Studio with motion.dev, cookie tester endpoints, and optional Telegram mode', async () => {
+    const dir = makeTempDir();
+
+    // Unit-level cookie inspector & validation
+    const summary = inspectCookieString('token=abc123; cf_clearance=xyz; __ddg1_=def; theme=dark');
+    expect(summary.hasToken).toBe(true);
+    expect(summary.hasCfClearance).toBe(true);
+    expect(summary.hasDdg).toBe(true);
+    expect(summary.totalKeys).toBe(4);
+
+    const invalidCookiesProbe = await SetupConnectionTester.testPlayerokCookies({ cookies: 'broken' });
+    expect(invalidCookiesProbe.ok).toBe(false);
+    expect(invalidCookiesProbe.status).toBe('invalid');
+
+    const invalidTgProbe = await SetupConnectionTester.testTelegramToken({ token: 'not-a-token' });
+    expect(invalidTgProbe.ok).toBe(false);
+    expect(invalidTgProbe.message.length).toBeGreaterThan(0);
+
+    // Web Setup Studio server
+    const server = new WebSetupServer({ dataDir: dir, port: 0 });
+    const baseUrl = await server.start();
+    try {
+      const pageResp = await fetch(baseUrl);
+      expect(pageResp.status).toBe(200);
+      const html = await pageResp.text();
+      expect(html).toContain('/assets/motion.js');
+      expect(html).toContain('name="controlMode" value="web"');
+      expect(html).toContain('id="test-cookies-btn"');
+      expect(html).toContain('/api/test-telegram');
+      expect(html).toContain('<details');
+
+      const motionResp = await fetch(`${baseUrl}/assets/motion.js`);
+      expect(motionResp.status).toBe(200);
+      expect((await motionResp.text()).length).toBeGreaterThan(5000);
+
+      // CSRF protection on live test endpoints
+      const noCsrfCookies = await fetch(`${baseUrl}/api/test-cookies`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cookies: 'token=123' }),
+      });
+      expect(noCsrfCookies.status).toBe(403);
+
+      const csrfMatch = html.match(/const CSRF = "([^"]+)"/);
+      expect(csrfMatch).not.toBeNull();
+      const csrf = csrfMatch![1];
+
+      const testCookiesResp = await fetch(`${baseUrl}/api/test-cookies`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ csrfToken: csrf, cookies: 'broken' }),
+      });
+      expect(testCookiesResp.status).toBe(200);
+      const testCookiesJson = (await testCookiesResp.json()) as { ok: boolean; status: string };
+      expect(testCookiesJson.ok).toBe(false);
+      expect(testCookiesJson.status).toBe('invalid');
+
+      const testTgResp = await fetch(`${baseUrl}/api/test-telegram`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ csrfToken: csrf, token: 'bad' }),
+      });
+      expect(testTgResp.status).toBe(200);
+      const testTgJson = (await testTgResp.json()) as { ok: boolean; message: string };
+      expect(testTgJson.ok).toBe(false);
+      expect(testTgJson.message.length).toBeGreaterThan(0);
+
+      // Save Web-only control mode (Telegram disabled) + SQLite
+      const saveResp = await fetch(`${baseUrl}/api/save`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          csrfToken: csrf,
+          input: {
+            profile: 'default',
+            preset: 'balanced',
+            controlMode: 'web',
+            playerokCookies: 'token=sample_token_value; cf_clearance=sample_cf',
+            storageBackend: 'sqlite',
+            webPort: 0,
+          },
+        }),
+      });
+      expect(saveResp.status).toBe(200);
+    } finally {
+      await server.stop();
+    }
+
+    // Verify saved config disables Telegram and enables Web Admin Panel
+    const mgr = new YamlConfigManager(dir);
+    const saved = mgr.load({ includeEnv: false });
+    expect(saved.telegram.enabled).toBe(false);
+    expect(saved.web.enabled).toBe(true);
+    expect(saved.storage.backend).toBe('sqlite');
+
+    // Doctor reports Telegram checks as ok when disabled
+    const report = await buildDoctorReport(dir);
+    const tgTokenCheck = report.checks.find((c) => c.id === 'telegram-token');
+    const tgOwnersCheck = report.checks.find((c) => c.id === 'telegram-owners');
+    expect(tgTokenCheck?.ok).toBe(true);
+    expect(tgTokenCheck?.detail).toContain('отключён');
+    expect(tgOwnersCheck?.ok).toBe(true);
+
+    // Application boots in Web-only mode without Telegram service
+    const app = await createApplication({
+      dataDir: dir,
+      dryRun: true,
+      silentConsole: true,
+    });
+    expect(app.ctx.get('telegram', false)).toBeUndefined();
+    expect(app.ctx.get('webDashboard', false)).toBeDefined();
+    await app.stop();
   });
 
   it('handles Telegram /wizard preset & web toggle actions cleanly', async () => {

@@ -413,6 +413,8 @@ export class YamlConfigManager {
     };
 
     const next = structuredClone(config);
+    const tgEnabled = isTruthy(env.PKH_TELEGRAM_ENABLED);
+    if (tgEnabled !== undefined) next.telegram.enabled = tgEnabled;
     if (env.PKH_TELEGRAM_TOKEN) next.telegram.api.token = env.PKH_TELEGRAM_TOKEN;
     if (env.PKH_TELEGRAM_API_URL) next.telegram.api.custom_api_url = env.PKH_TELEGRAM_API_URL;
     if (env.PKH_TELEGRAM_PROXY) next.telegram.api.proxy = env.PKH_TELEGRAM_PROXY;

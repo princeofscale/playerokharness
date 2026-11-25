@@ -5,6 +5,7 @@ import {
 } from '@pkh/core';
 
 export type SetupMode = 'cli' | 'web' | 'telegram';
+export type ControlMode = 'web' | 'telegram' | 'both';
 export type SetupPresetId = 'quick' | 'full-shop' | 'monitor' | 'custom';
 
 export interface SetupPresetDefinition {
@@ -17,6 +18,8 @@ export interface SetupPresetDefinition {
 export interface SetupFormInput {
   profile?: string;
   preset: SetupPresetId;
+  controlMode?: ControlMode;
+  telegramEnabled?: boolean;
   telegramToken?: string;
   telegramApiUrl?: string;
   telegramProxy?: string;
@@ -31,6 +34,8 @@ export interface SetupFormInput {
   autoBumpEnabled?: boolean;
   blacklistAutoRefund?: boolean;
   notificationsEnabled?: boolean;
+  storageBackend?: 'json' | 'sqlite';
+  logFormat?: 'text' | 'json';
   webEnabled?: boolean;
   webHost?: string;
   webPort?: number;
@@ -128,6 +133,18 @@ export class SetupPresetCatalog {
     const preset = this.find(input.preset);
     preset.apply(cfg);
 
+    if (input.controlMode === 'web') {
+      cfg.web.enabled = true;
+      cfg.telegram.enabled = false;
+    } else if (input.controlMode === 'telegram') {
+      cfg.web.enabled = false;
+      cfg.telegram.enabled = true;
+    } else if (input.controlMode === 'both') {
+      cfg.web.enabled = true;
+      cfg.telegram.enabled = true;
+    }
+
+    if (input.telegramEnabled !== undefined) cfg.telegram.enabled = input.telegramEnabled;
     if (input.telegramToken?.trim()) cfg.telegram.api.token = input.telegramToken.trim();
     if (input.telegramApiUrl !== undefined) {
       cfg.telegram.api.custom_api_url = input.telegramApiUrl.trim()
@@ -181,6 +198,12 @@ export class SetupPresetCatalog {
     if (input.strictPluginIntegrity !== undefined) {
       cfg.plugins.strict_integrity = input.strictPluginIntegrity;
     }
+    if (input.storageBackend === 'sqlite' || input.storageBackend === 'json') {
+      cfg.storage.backend = input.storageBackend;
+    }
+    if (input.logFormat === 'json' || input.logFormat === 'text') {
+      cfg.logs.format = input.logFormat;
+    }
 
     const saved = storage.setConfig(cfg);
 
@@ -188,6 +211,15 @@ export class SetupPresetCatalog {
     const profileName = input.profile?.trim();
     if (profileName && profileName !== 'default') {
       profilePatchPath = storage.configManager.profiles.savePatch(profileName, {
+        telegram: {
+          enabled: saved.telegram.enabled,
+        },
+        storage: {
+          backend: saved.storage.backend,
+        },
+        logs: {
+          format: saved.logs.format,
+        },
         playerok: {
           auto_restore_items: {
             sold: saved.playerok.auto_restore_items.sold,

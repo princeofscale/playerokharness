@@ -17,6 +17,7 @@
   "dependencies": {
     "@pkh/adapter": "workspace:*",
     "@pkh/core": "workspace:*",
-    "cordis": "4.0.0-rc.13"
+    "cordis": "4.0.0-rc.13",
+    "motion": "^14.14.0"
   }
 }

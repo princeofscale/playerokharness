@@ -1,49 +1,54 @@
 import { escapeHtml } from './render.js';
 import type { AdminStateSnapshot } from './admin-controller.js';
 
-const TOGGLE_LABELS: Array<{ key: string; label: string }> = [
-  { key: 'auto_restore_sold', label: '♻️ Автовосстановление проданных' },
-  { key: 'auto_restore_expired', label: '🕒 Автовосстановление истёкших' },
-  { key: 'auto_complete', label: '✅ Автоподтверждение сделок' },
-  { key: 'auto_bump', label: '⬆️ Автоподнятие товаров' },
-  { key: 'blacklist_auto_refund', label: '🚫 Автовозврат ЧС' },
-  { key: 'notifications', label: '🔔 Уведомления Telegram' },
-  { key: 'strict_plugin_integrity', label: '🛡️ Строгая проверка SHA-256 плагинов' },
+const TOGGLE_LABELS: Array<{ key: string; label: string; hint: string }> = [
+  { key: 'telegram_enabled', label: 'Telegram-бот', hint: 'Вкл/выкл интерфейс Telegram (применится при перезапуске)' },
+  { key: 'auto_restore_sold', label: 'Автовосстановление проданных', hint: 'Публиковать заново после продажи' },
+  { key: 'auto_restore_expired', label: 'Автовосстановление истёкших', hint: 'Обновлять лоты с истёкшим сроком' },
+  { key: 'auto_complete', label: 'Автоподтверждение сделок', hint: 'Переводить оплаченные сделки в SENT' },
+  { key: 'auto_bump', label: 'Автоподнятие товаров', hint: 'Интервальное и позиционное поднятие' },
+  { key: 'blacklist_auto_refund', label: 'Автовозврат ЧС', hint: 'Автоматический возврат покупателям из ЧС' },
+  { key: 'notifications', label: 'Уведомления о событиях', hint: 'Рассылка в Telegram и внешние каналы' },
+  { key: 'strict_plugin_integrity', label: 'Строгая проверка SHA-256', hint: 'Блокировать изменённые внешние плагины' },
 ];
 
 /**
- * Renders the interactive Web Admin Panel (`/admin`).
+ * Renders the modern interactive Web Admin Panel (`/admin`) powered by Motion (`motion.dev`).
  *
- * Standards applied (modern-web-guidance):
- * - Native `<dialog>` confirmation modal (no `role="dialog"` / `aria-modal`, safe action `autofocus`,
- *   `overscroll-behavior: contain` on `dialog:modal` and `dialog::backdrop`, `returnValue` reset).
- * - Persistent toast notifications (`popover="manual"` inside `<div role="region">`, keyboard-focusable
- *   close button, `ariaNotify()` with pre-populated live-region fallback, suppressed while modal open,
- *   separate `transition-behavior: allow-discrete` + `prefers-reduced-motion` support).
- * - Strict CSP with per-request `nonce` and `require-trusted-types-for 'script'`; client script uses
- *   `textContent` / DOM creation only (no raw `innerHTML` writes).
+ * Standards applied (`modern-web-guidance`):
+ * - `dark-mode` + `dark-mode-toggle`: system preference by default, `<meta name="color-scheme">`
+ *   mapped to `:root` via `:has()`, FOUC-prevention inline script, two-state toggle.
+ * - `dialog`: native `<dialog>` confirmation modal (safe action `autofocus`, `overscroll-behavior: contain`
+ *   on `dialog:modal` and `dialog::backdrop`, `returnValue` reset on `close`).
+ * - `persistent-toast-notifications`: `popover="manual"` inside `<div role="region">`, keyboard-focusable
+ *   close control, `ariaNotify()` + live-region fallback, suppressed while modal open, separate
+ *   `transition-behavior: allow-discrete` + `prefers-reduced-motion`.
+ * - `trusted-types`: strict CSP with `nonce` + `require-trusted-types-for 'script'`, DOM updates via `textContent`.
  */
 export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): string {
-  const togglesHtml = TOGGLE_LABELS.map(({ key, label }) => {
+  const togglesHtml = TOGGLE_LABELS.map(({ key, label, hint }) => {
     const on = Boolean(state.toggles[key]);
-    return `<button type="button" class="toggle-btn ${on ? 'is-on' : 'is-off'}" data-action="toggle-setting" data-key="${escapeHtml(key)}" aria-pressed="${on ? 'true' : 'false'}">
-      <span>${escapeHtml(label)}</span>
-      <strong>${on ? 'ВКЛ' : 'ВЫКЛ'}</strong>
+    return `<button type="button" class="toggle-card ${on ? 'is-on' : 'is-off'}" data-action="toggle-setting" data-key="${escapeHtml(key)}" aria-pressed="${on ? 'true' : 'false'}">
+      <span class="toggle-meta">
+        <span class="toggle-title">${escapeHtml(label)}</span>
+        <span class="toggle-hint">${escapeHtml(hint)}</span>
+      </span>
+      <span class="switch-pill" aria-hidden="true"><span class="switch-thumb"></span></span>
     </button>`;
   }).join('\n');
 
   const pluginsHtml =
     state.plugins.length === 0
-      ? '<p class="muted">Нет зарегистрированных плагинов.</p>'
+      ? '<p class="muted">Внешние плагины пока не установлены.</p>'
       : `<table>
-      <thead><tr><th>Плагин</th><th>Версия</th><th>Статус</th><th>Действие</th></tr></thead>
+      <thead><tr><th>Плагин</th><th>Версия</th><th>Статус</th><th>Управление</th></tr></thead>
       <tbody>${state.plugins
         .map(
           (p) => `<tr>
-        <td><code>${escapeHtml(p.id)}</code> — ${escapeHtml(p.name)}</td>
-        <td>${escapeHtml(p.version)}</td>
-        <td>${p.error ? `❌ ${escapeHtml(p.error)}` : p.enabled ? '🟢 активен' : '⚪ выкл'}</td>
-        <td><button type="button" class="btn-sm" data-action="toggle-plugin" data-id="${escapeHtml(p.id)}">${p.enabled ? 'Выключить' : 'Включить'}</button></td>
+        <td><code>${escapeHtml(p.id)}</code> · <strong>${escapeHtml(p.name)}</strong></td>
+        <td class="num">${escapeHtml(p.version)}</td>
+        <td><span class="status-pill ${p.error ? 'is-err' : p.enabled ? 'is-ok' : 'is-off'}">${p.error ? escapeHtml(p.error) : p.enabled ? 'Активен' : 'Выключен'}</span></td>
+        <td><button type="button" class="btn btn-sm btn-secondary" data-action="toggle-plugin" data-id="${escapeHtml(p.id)}">${p.enabled ? 'Выключить' : 'Включить'}</button></td>
       </tr>`,
         )
         .join('')}</tbody>
@@ -57,11 +62,11 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
       <tbody>${state.deliveryRules
         .map(
           (r) => `<tr>
-        <td>${r.index + 1}</td>
-        <td>${escapeHtml(r.label)}</td>
-        <td>${r.piece ? '📦 поштучно' : '💬 текст'}</td>
-        <td>${r.piece ? `${r.stock}${r.reserved > 0 ? ` (резерв: ${r.reserved})` : ''}` : r.hasMessage ? 'задан' : 'пусто'}</td>
-        <td><button type="button" class="btn-danger" data-confirm="Удалить правило авто-выдачи #${r.index + 1}?" data-action="delete-rule" data-index="${r.index}">Удалить</button></td>
+        <td class="num">${r.index + 1}</td>
+        <td><strong>${escapeHtml(r.label)}</strong></td>
+        <td><span class="status-pill is-info">${r.piece ? 'Поштучно' : 'Сообщение'}</span></td>
+        <td class="num">${r.piece ? `${r.stock}${r.reserved > 0 ? ` (резерв: ${r.reserved})` : ''}` : r.hasMessage ? 'задан' : 'пусто'}</td>
+        <td><button type="button" class="btn btn-sm btn-danger" data-confirm="Удалить правило авто-выдачи #${r.index + 1}?" data-action="delete-rule" data-index="${r.index}">Удалить</button></td>
       </tr>`,
         )
         .join('')}</tbody>
@@ -76,18 +81,22 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
         .map(
           (b) => `<tr>
         <td><strong>${escapeHtml(b.username)}</strong></td>
-        <td>${escapeHtml(b.reason || '—')}</td>
-        <td><button type="button" class="btn-danger" data-confirm="Убрать ${escapeHtml(b.username)} из чёрного списка?" data-action="remove-blacklist" data-username="${escapeHtml(b.username)}">Убрать</button></td>
+        <td class="muted">${escapeHtml(b.reason || '—')}</td>
+        <td><button type="button" class="btn btn-sm btn-danger" data-confirm="Убрать ${escapeHtml(b.username)} из чёрного списка?" data-action="remove-blacklist" data-username="${escapeHtml(b.username)}">Убрать</button></td>
       </tr>`,
         )
         .join('')}</tbody>
     </table>`;
 
   const queueHtml = state.queue
-    ? `<p class="muted">pending: <strong>${state.queue.pending}</strong> · dead (DLQ): <strong>${state.queue.dead}</strong> · всего: <strong>${state.queue.total}</strong></p>
+    ? `<div class="kpi-row">
+         <div class="kpi"><span class="kpi-k">Pending</span><span class="kpi-v">${state.queue.pending}</span></div>
+         <div class="kpi"><span class="kpi-k">Dead-Letter (DLQ)</span><span class="kpi-v ${state.queue.dead > 0 ? 'is-err' : ''}">${state.queue.dead}</span></div>
+         <div class="kpi"><span class="kpi-k">Всего задач</span><span class="kpi-v">${state.queue.total}</span></div>
+       </div>
        <div class="row-actions">
-         <button type="button" class="btn-primary" data-action="recover-queue">♻️ Повторить DLQ и обработать</button>
-         <button type="button" class="btn-danger" data-confirm="Очистить все задачи в Dead-Letter Queue? Действие необратимо." data-action="purge-dlq">🧹 Очистить DLQ</button>
+         <button type="button" class="btn btn-primary" data-action="recover-queue">Повторить DLQ и обработать</button>
+         <button type="button" class="btn btn-danger" data-confirm="Очистить все задачи в Dead-Letter Queue? Действие необратимо." data-action="purge-dlq">Очистить DLQ</button>
        </div>`
     : '<p class="muted">Сервис очереди повторов не подключён.</p>';
 
@@ -97,121 +106,340 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<script nonce="${escapeHtml(nonce)}">
+try{var s=localStorage.getItem("pkh-color-scheme");if(s==="light"||s==="dark")document.querySelector('meta[name="color-scheme"]').content=s;}catch{}
+</script>
 <title>Админ-панель · PlayerOK Harness</title>
 <style>
   :root {
-    --bg-light: #f4f6fb;
-    --bg-dark: #0f1115;
-    --card-light: #ffffff;
-    --card-dark: #171a21;
-    --border-light: #d7deea;
-    --border-dark: #262b36;
-    --text-light: #111827;
-    --text-dark: #e6e8ec;
-    --muted-light: #526071;
-    --muted-dark: #8c95a6;
-    --brand-light: #0369a1;
-    --brand-dark: #38bdf8;
-    --brand-text-light: #ffffff;
-    --brand-text-dark: #061826;
-    --ok-light: #15803d;
-    --ok-dark: #4ade80;
-    --danger-light: #b91c1c;
-    --danger-dark: #f87171;
+    --bg-l: #f6f7fb;
+    --bg-d: #090b10;
+    --card-l: rgba(255, 255, 255, 0.9);
+    --card-d: rgba(17, 20, 29, 0.86);
+    --card-solid-l: #ffffff;
+    --card-solid-d: #111520;
+    --card-2-l: #eef1f7;
+    --card-2-d: #171c2b;
+    --border-l: rgba(15, 23, 42, 0.11);
+    --border-d: rgba(255, 255, 255, 0.09);
+    --border-strong-l: rgba(15, 23, 42, 0.2);
+    --border-strong-d: rgba(255, 255, 255, 0.16);
+    --text-l: #0f172a;
+    --text-d: #f1f5f9;
+    --muted-l: #475569;
+    --muted-d: #94a3b8;
+    --accent-l: #2563eb;
+    --accent-d: #60a5fa;
+    --accent-fg-l: #ffffff;
+    --accent-fg-d: #051126;
+    --ok-l: #15803d;
+    --ok-d: #4ade80;
+    --ok-bg-l: rgba(21, 128, 61, 0.1);
+    --ok-bg-d: rgba(74, 222, 128, 0.12);
+    --danger-l: #b91c1c;
+    --danger-d: #f87171;
+    --danger-bg-l: rgba(185, 28, 28, 0.09);
+    --danger-bg-d: rgba(248, 113, 113, 0.12);
 
-    --bg: var(--bg-light);
-    --card: var(--card-light);
-    --border: var(--border-light);
-    --text: var(--text-light);
-    --muted: var(--muted-light);
-    --brand: var(--brand-light);
-    --brand-text: var(--brand-text-light);
-    --ok: var(--ok-light);
-    --danger: var(--danger-light);
+    --bg: var(--bg-l);
+    --card: var(--card-l);
+    --card-solid: var(--card-solid-l);
+    --card-2: var(--card-2-l);
+    --border: var(--border-l);
+    --border-strong: var(--border-strong-l);
+    --text: var(--text-l);
+    --muted: var(--muted-l);
+    --accent: var(--accent-l);
+    --accent-fg: var(--accent-fg-l);
+    --ok: var(--ok-l);
+    --ok-bg: var(--ok-bg-l);
+    --danger: var(--danger-l);
+    --danger-bg: var(--danger-bg-l);
 
     @media (prefers-color-scheme: dark) {
-      --bg: var(--bg-dark);
-      --card: var(--card-dark);
-      --border: var(--border-dark);
-      --text: var(--text-dark);
-      --muted: var(--muted-dark);
-      --brand: var(--brand-dark);
-      --brand-text: var(--brand-text-dark);
-      --ok: var(--ok-dark);
-      --danger: var(--danger-dark);
+      --bg: var(--bg-d);
+      --card: var(--card-d);
+      --card-solid: var(--card-solid-d);
+      --card-2: var(--card-2-d);
+      --border: var(--border-d);
+      --border-strong: var(--border-strong-d);
+      --text: var(--text-d);
+      --muted: var(--muted-d);
+      --accent: var(--accent-d);
+      --accent-fg: var(--accent-fg-d);
+      --ok: var(--ok-d);
+      --ok-bg: var(--ok-bg-d);
+      --danger: var(--danger-d);
+      --danger-bg: var(--danger-bg-d);
     }
 
     @supports (color: light-dark(white, black)) {
-      --bg: light-dark(var(--bg-light), var(--bg-dark));
-      --card: light-dark(var(--card-light), var(--card-dark));
-      --border: light-dark(var(--border-light), var(--border-dark));
-      --text: light-dark(var(--text-light), var(--text-dark));
-      --muted: light-dark(var(--muted-light), var(--muted-dark));
-      --brand: light-dark(var(--brand-light), var(--brand-dark));
-      --brand-text: light-dark(var(--brand-text-light), var(--brand-text-dark));
-      --ok: light-dark(var(--ok-light), var(--ok-dark));
-      --danger: light-dark(var(--danger-light), var(--danger-dark));
+      --bg: light-dark(var(--bg-l), var(--bg-d));
+      --card: light-dark(var(--card-l), var(--card-d));
+      --card-solid: light-dark(var(--card-solid-l), var(--card-solid-d));
+      --card-2: light-dark(var(--card-2-l), var(--card-2-d));
+      --border: light-dark(var(--border-l), var(--border-d));
+      --border-strong: light-dark(var(--border-strong-l), var(--border-strong-d));
+      --text: light-dark(var(--text-l), var(--text-d));
+      --muted: light-dark(var(--muted-l), var(--muted-d));
+      --accent: light-dark(var(--accent-l), var(--accent-d));
+      --accent-fg: light-dark(var(--accent-fg-l), var(--accent-fg-d));
+      --ok: light-dark(var(--ok-l), var(--ok-d));
+      --ok-bg: light-dark(var(--ok-bg-l), var(--ok-bg-d));
+      --danger: light-dark(var(--danger-l), var(--danger-d));
+      --danger-bg: light-dark(var(--danger-bg-l), var(--danger-bg-d));
     }
 
     color-scheme: light dark;
-    accent-color: var(--brand);
+    accent-color: var(--accent);
   }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+  :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
-  header { padding: 14px 24px; border-bottom: 1px solid var(--border); display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
-  header h1 { margin: 0; font-size: 16px; }
-  nav { display: flex; gap: 12px; flex-wrap: wrap; }
-  nav a { color: var(--muted); text-decoration: none; padding: 4px 8px; border-radius: 6px; }
-  nav a.active { color: var(--brand-text); background: var(--brand); font-weight: 600; }
-  main { max-width: 1080px; margin: 0 auto; padding: 24px; display: grid; gap: 16px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 20px; }
-  .card h2 { margin: 0 0 12px; font-size: 15px; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background:
+      radial-gradient(640px 360px at 12% -5%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 70%),
+      radial-gradient(520px 320px at 90% 4%, color-mix(in srgb, #8b5cf6 10%, transparent), transparent 72%),
+      var(--bg);
+    color: var(--text);
+    font: 14px/1.58 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    padding: 14px 24px;
+    background: var(--card);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .brand-wrap { display: flex; align-items: center; gap: 10px; }
+  .brand-badge {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, var(--accent), #6366f1);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+  }
+  header h1 { margin: 0; font-size: 15.5px; font-weight: 650; letter-spacing: -0.015em; }
+  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  nav { display: flex; gap: 4px; flex-wrap: wrap; }
+  nav a {
+    color: var(--muted);
+    text-decoration: none;
+    padding: 6px 11px;
+    border-radius: 9px;
+    font-size: 13.5px;
+    font-weight: 500;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  nav a:hover { color: var(--text); background: var(--card-2); }
+  nav a.active { color: var(--accent-fg); background: var(--accent); font-weight: 600; }
+  .icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--text);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+
+  main { max-width: 1140px; margin: 0 auto; padding: 26px 24px 56px; display: grid; gap: 18px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 20px 22px;
+    box-shadow: 0 14px 36px -26px rgba(0, 0, 0, 0.35);
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .card h2 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
   .muted { color: var(--muted); }
-  .toggle-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
-  .toggle-btn { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; cursor: pointer; text-align: left; }
-  .toggle-btn.is-on { border-color: var(--ok); }
-  .toggle-btn.is-on strong { color: var(--ok); }
-  .toggle-btn.is-off strong { color: var(--muted); }
-  .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-bottom: 12px; }
-  input[type="text"], textarea { width: 100%; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; }
+  .chip-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip {
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+
+  .toggle-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+  .toggle-card {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 13px 14px;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    background: var(--card-solid);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+  .toggle-card:hover { border-color: var(--border-strong); }
+  .toggle-card.is-on { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+  .toggle-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .toggle-title { font-weight: 600; font-size: 13.5px; }
+  .toggle-hint { font-size: 12px; color: var(--muted); }
+  .switch-pill {
+    width: 38px;
+    height: 22px;
+    border-radius: 999px;
+    background: var(--card-2);
+    border: 1px solid var(--border-strong);
+    padding: 2px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    transition: background-color 0.18s ease, border-color 0.18s ease;
+  }
+  .switch-thumb {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: transform 0.18s ease, background-color 0.18s ease;
+  }
+  .toggle-card.is-on .switch-pill { background: var(--ok); border-color: var(--ok); }
+  .toggle-card.is-on .switch-thumb { transform: translateX(16px); background: #fff; }
+
+  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+  @media (max-width: 860px) { .two-col { grid-template-columns: 1fr; } }
+
+  .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  input[type="text"], textarea {
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-strong);
+    background: var(--card-solid);
+    color: var(--text);
+    font: inherit;
+    font-size: 13.5px;
+  }
   .row-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  button.btn-primary { background: var(--brand); color: var(--brand-text); border: 0; border-radius: 7px; padding: 8px 14px; font: inherit; font-weight: 600; cursor: pointer; }
-  button.btn-sm { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
-  button.btn-danger { background: transparent; color: var(--danger); border: 1px solid var(--danger); border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 10px;
+    padding: 9px 14px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+  .btn-sm { padding: 5px 10px; font-size: 12.5px; border-radius: 8px; }
+  .btn-primary { background: var(--accent); color: var(--accent-fg); }
+  .btn-primary:hover { filter: brightness(1.06); }
+  .btn-secondary { background: var(--card-solid); color: var(--text); border-color: var(--border-strong); }
+  .btn-secondary:hover { background: var(--card-2); }
+  .btn-danger { background: transparent; color: var(--danger); border-color: color-mix(in srgb, var(--danger) 55%, transparent); }
+  .btn-danger:hover { background: var(--danger-bg); }
+
+  .kpi-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .kpi {
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+  }
+  .kpi-k { display: block; font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi-v { display: block; font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .kpi-v.is-err { color: var(--danger); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { font-variant-numeric: tabular-nums; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    background: var(--card-2);
+    padding: 2px 6px;
+    border-radius: 6px;
+    color: var(--accent);
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .status-pill.is-ok { background: var(--ok-bg); color: var(--ok); }
+  .status-pill.is-err { background: var(--danger-bg); color: var(--danger); }
+  .status-pill.is-off { background: var(--card-2); color: var(--muted); }
+  .status-pill.is-info { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
 
   dialog:modal {
     overscroll-behavior: contain;
     max-width: 440px;
     width: calc(100% - 2rem);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    background: var(--card);
+    border: 1px solid var(--border-strong);
+    border-radius: 16px;
+    background: var(--card-solid);
     color: var(--text);
-    padding: 20px;
+    padding: 22px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   }
   dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
     background: rgb(0 0 0 / 55%);
+    backdrop-filter: blur(4px);
   }
-  dialog h1 { margin: 0 0 10px; font-size: 1.05rem; }
-  dialog form { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+  dialog h1 { margin: 0 0 8px; font-size: 1.05rem; font-weight: 650; }
+  dialog form { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 
-  #toast-region { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; max-width: 360px; z-index: 10; }
+  #toast-region { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; max-width: 360px; z-index: 10; }
   .toast-item {
     position: relative;
     inset: auto;
     margin: 0;
-    padding: 10px 14px;
-    border-radius: 9px;
-    border: 1px solid var(--border);
-    background: var(--card);
+    padding: 11px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--border-strong);
+    background: var(--card-solid);
     color: var(--text);
-    box-shadow: 0 6px 20px rgb(0 0 0 / 22%);
+    box-shadow: 0 12px 30px rgb(0 0 0 / 28%);
     display: flex;
     gap: 10px;
     align-items: center;
@@ -240,57 +468,86 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
 </head>
 <body>
 <header>
-  <h1>PlayerOK Harness — Админ-панель</h1>
-  <nav>
-    <a href="/">Обзор</a>
-    <a href="/analytics">Аналитика</a>
-    <a href="/deals">Сделки</a>
-    <a href="/queue">Очередь</a>
-    <a href="/audit">Аудит</a>
-    <a href="/logs">Логи</a>
-    <a href="/admin" class="active">Админка</a>
-  </nav>
+  <div class="brand-wrap">
+    <div class="brand-badge" aria-hidden="true">PKH</div>
+    <h1>PlayerOK Harness</h1>
+  </div>
+  <div class="header-right">
+    <nav>
+      <a href="/">Обзор</a>
+      <a href="/analytics">Аналитика</a>
+      <a href="/deals">Сделки</a>
+      <a href="/queue">Очередь</a>
+      <a href="/audit">Аудит</a>
+      <a href="/logs">Логи</a>
+      <a href="/admin" class="active">Админка</a>
+    </nav>
+    <button type="button" class="icon-btn" id="theme-toggle" title="Переключить тему" aria-label="Переключить светлую или тёмную тему">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+    </button>
+  </div>
 </header>
+
 <main>
-  <section class="card">
-    <h2>⚙️ Быстрые переключатели (<code>settings.yaml</code> · backend: <code>${escapeHtml(state.storageBackend)}</code> · logs: <code>${escapeHtml(state.logFormat)}</code>)</h2>
+  <section class="card" data-anim-card>
+    <div class="card-head">
+      <h2>Быстрые переключатели системы</h2>
+      <div class="chip-row">
+        <span class="chip">config: settings.yaml</span>
+        <span class="chip">storage: ${escapeHtml(state.storageBackend)}</span>
+        <span class="chip">logs: ${escapeHtml(state.logFormat)}</span>
+      </div>
+    </div>
     <div class="toggle-grid">${togglesHtml}</div>
   </section>
 
-  <section class="card">
-    <h2>🔌 Плагины Cordis 4</h2>
+  <section class="card" data-anim-card>
+    <div class="card-head">
+      <h2>Плагины Cordis 4</h2>
+      <span class="chip">Всего: ${state.plugins.length}</span>
+    </div>
     ${pluginsHtml}
   </section>
 
-  <section class="card">
-    <h2>🚀 Правила авто-выдачи</h2>
-    <form id="add-rule-form">
-      <div class="form-row">
-        <input type="text" id="rule-phrase" placeholder="Ключевая фраза товара (например Steam Key)" required>
-        <input type="text" id="rule-payload" placeholder="Текст выдачи или ключи через ;">
+  <div class="two-col">
+    <section class="card" data-anim-card>
+      <div class="card-head">
+        <h2>Правила авто-выдачи</h2>
+        <span class="chip">${state.deliveryRules.length}</span>
       </div>
-      <div class="row-actions">
-        <label><input type="checkbox" id="rule-piece"> Поштучная выдача (ключи)</label>
-        <button type="submit" class="btn-primary">➕ Добавить правило</button>
-      </div>
-    </form>
-    ${rulesHtml}
-  </section>
+      <form id="add-rule-form">
+        <div class="form-row">
+          <input type="text" id="rule-phrase" placeholder="Ключевая фраза товара (например Steam Key)" required>
+          <input type="text" id="rule-payload" placeholder="Текст выдачи или ключи через ;">
+        </div>
+        <div class="row-actions">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;"><input type="checkbox" id="rule-piece"> Поштучная выдача</label>
+          <button type="submit" class="btn btn-primary btn-sm">Добавить правило</button>
+        </div>
+      </form>
+      ${rulesHtml}
+    </section>
 
-  <section class="card">
-    <h2>🚫 Чёрный список</h2>
-    <form id="add-bl-form">
-      <div class="form-row">
-        <input type="text" id="bl-user" placeholder="Никнейм покупателя" required>
-        <input type="text" id="bl-reason" placeholder="Причина (необязательно)">
+    <section class="card" data-anim-card>
+      <div class="card-head">
+        <h2>Чёрный список</h2>
+        <span class="chip">${state.blacklist.length}</span>
       </div>
-      <button type="submit" class="btn-primary">🚫 Добавить в ЧС</button>
-    </form>
-    ${blacklistHtml}
-  </section>
+      <form id="add-bl-form">
+        <div class="form-row">
+          <input type="text" id="bl-user" placeholder="Никнейм покупателя" required>
+          <input type="text" id="bl-reason" placeholder="Причина (необязательно)">
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Добавить в ЧС</button>
+      </form>
+      ${blacklistHtml}
+    </section>
+  </div>
 
-  <section class="card">
-    <h2>🔁 Очередь повторов и Dead-Letter Queue</h2>
+  <section class="card" data-anim-card>
+    <div class="card-head">
+      <h2>Очередь повторов и Dead-Letter Queue</h2>
+    </div>
     ${queueHtml}
   </section>
 </main>
@@ -299,8 +556,8 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
   <h1 id="confirm-title">Подтвердите действие</h1>
   <p id="confirm-text" class="muted"></p>
   <form method="dialog">
-    <button type="submit" value="cancel" class="btn-sm" autofocus>Отмена</button>
-    <button type="submit" value="confirm" class="btn-danger">Подтвердить</button>
+    <button type="submit" value="cancel" class="btn btn-secondary btn-sm" autofocus>Отмена</button>
+    <button type="submit" value="confirm" class="btn btn-danger btn-sm">Подтвердить</button>
   </form>
 </dialog>
 
@@ -308,6 +565,7 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
 <p class="visually-hidden">Уведомления панели администратора</p>
 <div id="toast-live" class="visually-hidden" aria-live="polite"></div>
 
+<script src="/assets/motion.js" nonce="${escapeHtml(nonce)}"></script>
 <script nonce="${escapeHtml(nonce)}">
 (() => {
   if (!window.trustedTypes) {
@@ -315,6 +573,29 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
   }
   window.trustedTypes.createPolicy('pkh-admin', {
     createHTML: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+  });
+
+  const M = window.Motion || null;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (M && typeof M.animate === 'function' && typeof M.stagger === 'function' && !reducedMotion) {
+    try {
+      M.animate('[data-anim-card]', { opacity: [0, 1], y: [10, 0] }, { delay: M.stagger(0.05), duration: 0.32, easing: [0.22, 1, 0.36, 1] });
+    } catch {}
+  }
+
+  // Two-state theme override toggle (modern-web-guidance: dark-mode-toggle)
+  const themeMeta = document.querySelector('meta[name="color-scheme"]');
+  document.getElementById('theme-toggle')?.addEventListener('click', () => {
+    const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const stored = (() => { try { return localStorage.getItem('pkh-color-scheme'); } catch { return null; } })();
+    const rendered = stored || (sysDark ? 'dark' : 'light');
+    const target = rendered === 'dark' ? 'light' : 'dark';
+    const sysScheme = sysDark ? 'dark' : 'light';
+    try {
+      if (target === sysScheme) localStorage.removeItem('pkh-color-scheme');
+      else localStorage.setItem('pkh-color-scheme', target);
+    } catch {}
+    themeMeta.content = target === sysScheme ? 'light dark' : target;
   });
 
   const CSRF = ${JSON.stringify(state.csrfToken)};
@@ -346,7 +627,7 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
     span.textContent = message;
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.className = 'btn-sm';
+    closeBtn.className = 'btn btn-secondary btn-sm';
     closeBtn.textContent = 'Закрыть';
     closeBtn.setAttribute('popovertarget', el.id);
     closeBtn.setAttribute('popovertargetaction', 'hide');
@@ -381,7 +662,7 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
         return false;
       }
       showToast('Изменения сохранены', false, triggerEl);
-      setTimeout(() => window.location.reload(), 450);
+      setTimeout(() => window.location.reload(), 420);
       return true;
     } catch (err) {
       showToast('Сетевая ошибка: ' + String(err), true, triggerEl);
@@ -435,7 +716,7 @@ export function renderAdminPanel(state: AdminStateSnapshot, nonce: string): stri
     const raw = document.getElementById('rule-payload').value.trim();
     const piece = document.getElementById('rule-piece').checked;
     const payload = piece
-      ? { keyphrase, piece: true, goods: raw.split(';').map((s) => s.trim()).join('\n') }
+      ? { keyphrase, piece: true, goods: raw.split(';').map((s) => s.trim()).join('\\n') }
       : { keyphrase, piece: false, message: raw };
     void postAdmin('/api/admin/delivery-rules/add', payload, e.submitter);
   });

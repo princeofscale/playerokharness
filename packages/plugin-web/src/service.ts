@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createRequire } from 'node:module';
 import type { AddressInfo, Socket } from 'node:net';
+import path from 'node:path';
 import type { Logger } from 'cordis';
 import { type Context, Service, VERSION } from '@pkh/core';
 import { WebAdminController } from './admin-controller.js';
@@ -92,6 +95,20 @@ function parseRequestUrl(req: IncomingMessage, host: string, port: number): URL 
   }
 }
 
+let cachedMotionBundle: string | null = null;
+
+function loadMotionBundle(): string {
+  if (cachedMotionBundle !== null) return cachedMotionBundle;
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve('motion/package.json');
+    cachedMotionBundle = fs.readFileSync(path.join(path.dirname(pkgPath), 'dist', 'motion.js'), 'utf8');
+  } catch {
+    cachedMotionBundle = '/* motion.dev bundle unavailable */\n';
+  }
+  return cachedMotionBundle;
+}
+
 function applySecurityHeaders(res: ServerResponse, scriptNonce?: string): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -100,8 +117,8 @@ function applySecurityHeaders(res: ServerResponse, scriptNonce?: string): void {
   res.setHeader(
     'Content-Security-Policy',
     scriptNonce
-      ? `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types pkh-admin`
-      : "default-src 'none'; style-src 'unsafe-inline'; connect-src 'self'",
+      ? `default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'self' 'nonce-${scriptNonce}'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types pkh-admin`
+      : "default-src 'none'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'",
   );
 }
 
@@ -333,6 +350,12 @@ export class WebDashboardService extends Service {
       const isAdminPost = req.method === 'POST' && url.pathname.startsWith('/api/admin/');
       if (req.method !== 'GET' && !isAdminPost) {
         this.sendText(res, 405, 'Метод не поддерживается: используйте GET или POST /api/admin/*');
+        return;
+      }
+
+      if (url.pathname === '/assets/motion.js' && req.method === 'GET') {
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        this.send(res, 200, 'application/javascript; charset=utf-8', loadMotionBundle());
         return;
       }
 

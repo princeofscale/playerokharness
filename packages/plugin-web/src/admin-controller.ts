@@ -40,6 +40,7 @@ export interface AdminActionResult {
 const MAX_ADMIN_BODY_BYTES = 64 * 1024;
 
 type ToggleKey =
+  | 'telegram_enabled'
   | 'auto_restore_sold'
   | 'auto_restore_expired'
   | 'auto_complete'
@@ -158,6 +159,7 @@ export class WebAdminController {
       deliveryRules,
       queue,
       toggles: {
+        telegram_enabled: cfg.telegram.enabled,
         auto_restore_sold: cfg.playerok.auto_restore_items.sold,
         auto_restore_expired: cfg.playerok.auto_restore_items.expired,
         auto_complete: cfg.playerok.auto_complete_deals.enabled,
@@ -395,6 +397,10 @@ export class WebAdminController {
       let nextVal: boolean | null = null;
       this.ctx.storage.updateConfig((cfg) => {
         switch (key) {
+          case 'telegram_enabled':
+            cfg.telegram.enabled = !cfg.telegram.enabled;
+            nextVal = cfg.telegram.enabled;
+            break;
           case 'auto_restore_sold':
             cfg.playerok.auto_restore_items.sold = !cfg.playerok.auto_restore_items.sold;
             nextVal = cfg.playerok.auto_restore_items.sold;

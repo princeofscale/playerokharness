@@ -157,10 +157,13 @@ export async function createApplication(options: AppOptions = {}): Promise<Playe
     }
   }
 
-  if (options.enableTelegram !== false) {
+  const telegramEnabled = options.enableTelegram ?? ctx.storage.getConfig().telegram.enabled;
+  if (telegramEnabled) {
     await ctx.use(TelegramService, {
       token: options.telegramToken,
     });
+  } else {
+    ctx.logger('pkh').info('Telegram-бот отключён в настройках (режим управления без Telegram)');
   }
 
   let started = false;

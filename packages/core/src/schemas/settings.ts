@@ -153,6 +153,7 @@ export const BotConfigSchema = z.object({
     }),
   }).prefault({}),
   telegram: z.object({
+    enabled: z.boolean().default(true),
     api: z.object({
       token: z.string().default(''),
       proxy: z.string().default(''),
@@ -163,6 +164,7 @@ export const BotConfigSchema = z.object({
       signed_users: z.array(z.number()).default([]),
     }).default({ password: '', signed_users: [] }),
   }).default({
+    enabled: true,
     api: { token: '', proxy: '', custom_api_url: '' },
     bot: { password: '', signed_users: [] },
   }),
@@ -396,6 +398,7 @@ export const DEFAULT_CONFIG: BotConfig = {
     },
   },
   telegram: {
+    enabled: true,
     api: {
       token: '',
       proxy: '',

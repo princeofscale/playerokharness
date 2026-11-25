@@ -111,8 +111,12 @@ export async function buildDoctorReport(
       {
         id: 'telegram-token',
         label: 'Telegram Token',
-        ok: isTgTokenValid(config.telegram.api.token),
-        detail: config.telegram.api.token ? 'валидный формат' : 'не задан',
+        ok: !config.telegram.enabled || isTgTokenValid(config.telegram.api.token),
+        detail: !config.telegram.enabled
+          ? 'отключён в настройках (режим Web Admin Panel)'
+          : config.telegram.api.token
+            ? 'валидный формат'
+            : 'не задан',
       },
       {
         id: 'playerok-cookies',
@@ -125,8 +129,10 @@ export async function buildDoctorReport(
       {
         id: 'telegram-owners',
         label: 'Владельцы Telegram',
-        ok: config.telegram.bot.signed_users.length > 0,
-        detail: `авторизовано: ${config.telegram.bot.signed_users.length}`,
+        ok: !config.telegram.enabled || config.telegram.bot.signed_users.length > 0,
+        detail: !config.telegram.enabled
+          ? 'отключён в настройках (режим Web Admin Panel)'
+          : `авторизовано: ${config.telegram.bot.signed_users.length}`,
       },
     ];
 
