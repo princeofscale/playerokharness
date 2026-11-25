@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, lint, typecheck & test
+        run: pnpm clean && pnpm build && pnpm lint && pnpm typecheck && pnpm test
+
+      - name: Package release archive & SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="playerokharness-${TAG}.tar.gz"
+          tar --exclude='./node_modules' --exclude='./.git' --exclude='./coverage' \
+            -czf "${ARCHIVE}" package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json \
+            Dockerfile docker-compose.yml README.md LICENSE scripts plugins-example packages
+          sha256sum "${ARCHIVE}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            playerokharness-*.tar.gz
+            SHA256SUMS.txt

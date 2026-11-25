@@ -238,15 +238,12 @@ describe('StorageService parsed-store cache', () => {
     // An external edit of the store file is picked up without a restart. The value
     // keeps the same byte length, so only mtime/revision can invalidate the cache.
     const cfgPath = ctx.storage.getStorePath('config');
-    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
-      logs: { max_file_size: number };
-    };
-    raw.logs.max_file_size = 888;
-    fs.writeFileSync(cfgPath, JSON.stringify(raw, null, 2), 'utf8');
+    const rawText = fs.readFileSync(cfgPath, 'utf8');
+    expect(rawText).toMatch(/max_file_size:\s*777/);
+    fs.writeFileSync(cfgPath, rawText.replace(/max_file_size:\s*777/, 'max_file_size: 888'), 'utf8');
     expect(ctx.storage.getConfig().logs.max_file_size).toBe(888);
 
-    raw.logs.max_file_size = 999;
-    fs.writeFileSync(cfgPath, JSON.stringify(raw, null, 2), 'utf8');
+    fs.writeFileSync(cfgPath, rawText.replace(/max_file_size:\s*777/, 'max_file_size: 999'), 'utf8');
     expect(ctx.storage.getConfig().logs.max_file_size).toBe(999);
 
     await ctx.fiber.dispose();

@@ -1,243 +1,222 @@
-<div align="center">
+# PlayerOK Harness (`pkh`)
 
-# ⚡ PlayerOK Harness (`pkh`)
-
-**Модульная платформа автоматизации PlayerOK с архитектурой «всё — плагин»**  
-Построена с нуля на **TypeScript**, **Cordis 4**, **grammY** и **Zod**
-
-[![CI](https://github.com/princeofscale/playerokharness/actions/workflows/ci.yml/badge.svg)](https://github.com/princeofscale/playerokharness/actions/workflows/ci.yml)
-[![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Cordis](https://img.shields.io/badge/Cordis-4.x-7C3AED?style=flat-square)](https://cordis.js.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](./LICENSE)
-
-[Возможности](#-возможности) · [Архитектура](#-архитектура) · [Быстрый старт](#-быстрый-старт) · [CLI `pkh`](#-команды-cli-pkh) · [Свои плагины](#-разработка-плагинов) · [Безопасность](#-надёжность-и-безопасность)
-
-</div>
+Модульный, расширяемый **OOP-харнесс автоматизации для PlayerOK** на **TypeScript 5**, **Cordis 4**, **grammY** и **Zod** со слоистой YAML-конфигурацией в стиле DeepSeek Harness, интерактивным мастером настройки (CLI / Web / Telegram) и полноценным Plugin SDK.
 
 ---
 
-## ✨ Возможности
+## Ключевые возможности
 
-### 🧩 Plugin-First на Cordis 4
-- **Изолированные сервисы и DI** — каждый компонент объявляет зависимости (`inject`), получает типизированные события (`ctx.on` / `ctx.parallel`) и автоматически очищает ресурсы при выгрузке (`ctx.effect` / `fiber.dispose()`).
-- **Горячее управление плагинами** — внешние `.mjs`/`.js` плагины устанавливаются прямо из Telegram, проходят проверку в изолированном дочернем процессе с автоматическим откатом при ошибке и включаются/выключаются без перезапуска ядра.
-
-### 🤖 Полный набор автоматизации
-- **🚀 Идемпотентная авто-выдача** — поштучная (с атомарным списанием из `goods`, сериализацией очереди и защитой от двойной выдачи по `deal.id`) и статичным сообщением; привязка по ссылке, UUID, slug или ключевым фразам.
-- **♻️ Авто-восстановление и пересоздание** — восстановление проданных и истёкших лотов (`free` / `premium` / `last`), **замена данных товара** (списание строки только после успешной публикации) и **пересоздание черновика** с переносом изображений, автоматической перепривязкой всех настроек и откатом черновика при сбое.
-- **⬆️ Авто-поднятие (день / ночь)** — режим по интервалу и режим контроля позиции (поднятие при выпадении ниже порога `streak ≥ 2` + кулдаун + отдельное ночное расписание).
-- **☑️ Авто-подтверждение сделок** — с идемпотентностью и гибкими списками `included` / `excluded`.
-- **💬 Авто-ответы и команды** — приветствие нового покупателя, настраиваемые шаблоны на события сделок/отзывов/проблем, вызов продавца (`!продавец` / `!seller`) и пользовательские команды.
-- **🚫 Чёрный список** — перехват сделок, блокировка автоматизации и опциональный авто-возврат.
-- **💸 Авто-вывод средств** — по расписанию на верифицированную карту, СБП или USDT (TRC20).
-- **📊 Статистика и кэш заказов** — сводка продаж за 24ч, 7 дней, 30 дней и всё время.
-- **📈 Аналитика (`@pkh/plugin-analytics`)** — постоянные дневные агрегаты (оборот, заказы,
-  подтверждения, возвраты), топ-5 товаров по выручке за период, идемпотентный бэкфилл из
-  кэша сделок и retention 400 дней.
-- **🔁 Очередь повторов (`@pkh/plugin-retry-queue`)** — персистентные задачи с экспоненциальным
-  backoff и джиттером, аренда с реклеймом после падения процесса, Dead-Letter Queue с алертами
-  и ручным повтором; сбой API больше не теряет выдачу, подтверждение, поднятие или возврат.
-- **🗒️ Журнал аудита** — append-only JSONL (`bot_data/audit.jsonl`) с fsync, ротацией, редакцией
-  секретов и retention: каждое автоматическое решение по деньгам и складу (выдача, резерв,
-  подтверждение, поднятие, восстановление, вывод, ЧС) оставляет запись. Значения ключей и
-  реквизиты вывода в журнал не попадают.
-- **🚦 Лимитирование исходящих вызовов** — token bucket на каждый HTTP-запрос и WS-кадр
-  (раздельные бюджеты), счётчики по операциям и классам ошибок; бот не устраивает шквал
-  запросов и не зависает при закрытии транспорта.
-
-### 📱 Панель управления в Telegram (`grammY`)
-- Плавающее меню с пагинацией и фильтрами (чаты, сделки, товары, отзывы, транзакции, правила, ЧС).
-- Полное редактирование настроек, интервалов, привязок, поштучных товаров (текст или `.txt`) и реквизитов вывода прямо из Telegram.
-- Отправка текста, быстрых ответов и **фотографий** в чаты PlayerOK прямо из Telegram.
-- **Setup Mode** — при обрыве или устаревших cookies процесс не падает, а запускает Telegram для починки подключения и авто-перепроверки.
-- Поддержка прокси (`HTTP/HTTPS`) и кастомного `apiRoot` (например, Cloudflare Workers).
-- **Раздел «Система»** — журнал аудита с пагинацией и подтверждением очистки, целостность
-  внешних плагинов (`ok` / `mismatch` / `unknown` / `missing`, несовпадения первыми), здоровье
-  рантайма (uptime, RSS, heap, версия Node, глубина очереди) и кнопка одноразовой ссылки на
-  веб-дашборд.
+- **Слоистая YAML-конфигурация (без `.env`-хаоса)**:
+  - `settings.yaml` — чистая структурная конфигурация без секретов;
+  - `.credentials.yaml` (`chmod 0600`) — изолированное хранилище токенов, cookies и паролей;
+  - `profiles/<name>/pkh.patch.yaml` — оверлеи профилей (`--profile prod`, `--profile dev`);
+  - `pkh config dump` / `pkh --dump-config` — просмотр скомпилированного конфига с редакцией секретов.
+- **Мастер первичной настройки в 3 режимах (`pkh setup`)**:
+  - **🖥️ CLI** (`@clack/prompts` + `picocolors`) — пошаговый интерактивный терминал с пресетами;
+  - **🌐 Web (localhost)** — локальный браузерный мастер настройки (`http://127.0.0.1:8788`) с тёмной/светлой темой, CSRF-защитой и живой валидацией;
+  - **🤖 Telegram Setup Mode** — быстрый запуск с токеном и дальнейшая настройка кнопками прямо в Telegram.
+- **OOP-архитектура и Cordis 4 Plugin SDK**:
+  - Абстрактный класс `BasePlugin` и реестр точек расширения `ctx.extensions` (`ExtensionRegistryService`);
+  - Внешние `.mjs`-плагины могут добавлять **чат-команды**, **deal-хуки (middleware автовыдачи)**, **виджеты веб-дашборда**, **кнопки действий в Telegram** и **каналы уведомлений** — всё автоматически отключается при выгрузке плагина;
+  - Генератор шаблона плагина: `pkh plugins create <name>`;
+  - Capability-песочница (`PluginSandbox`), subprocess-проверка (`PluginSubprocessVerifier`) и строгая проверка целостности SHA-256 (`plugins.strict_integrity`).
+- **Надёжность денежных и складских операций**:
+  - Резервирование поштучных ключей до сетевой отправки (`reserve → send → settle`), персистентная очередь повторов с lease-арендой, heartbeat и Dead-Letter Queue (`@pkh/plugin-retry-queue`);
+  - Журнал аудита (append-only JSONL с `fsync` и редакцией секретов), чистая прибыль (`net = gross - fees`), read-only веб-дашборд с SSE-реплеем и `/metrics` (Prometheus);
+  - Автоматическое восстановление после Telegram flood-wait `429` и `5xx` через `@grammyjs/auto-retry`.
 
 ---
 
-## 🏗️ Архитектура
+## Архитектура
 
 ```mermaid
 flowchart LR
-  CLI["@pkh/app<br/>CLI (pkh) + Bootstrap"] --> Core["@pkh/core<br/>Cordis 4 Context"]
-
-  subgraph CoreServices ["Базовые сервисы (@pkh/core)"]
-    Storage["StorageService<br/>Atomic JSON + Mutex + Zod + PKH_* env"]
-    Logs["LogSinkService<br/>Secret Redaction + Rotating Log"]
-    Plugins["PluginManagerService<br/>Subprocess Check + Hot Dispose"]
-    Sec["Access / Blacklist / Lock / BootReport / Updater"]
-  end
-
-  Core --> CoreServices
-  Core --> Adapter["@pkh/adapter<br/>PlayerokService"]
-  Adapter --> Mock["MockPlayerokTransport<br/>(--dry-run / tests)"]
-  Adapter --> GQL["GraphQLPlayerokTransport<br/>HTTP APQ + Multipart + WS + Catch-up"]
-
-  Core --> Auto["@pkh/plugin-automation<br/>9 Cordis-плагинов бизнес-логики"]
-  Core --> Retry["@pkh/plugin-retry-queue<br/>Persistent Retry + Backoff + DLQ"]
-  Core --> TG["@pkh/plugin-telegram<br/>TelegramService (grammY)"]
-  Core --> Ext["plugins/*.mjs<br/>Внешние пользовательские плагины"]
+  CLI["@pkh/app<br/>CLI · SetupWizard · Bootstrap"] --> CORE["@pkh/core<br/>Cordis 4 · YamlConfigManager · Extensions · BasePlugin"]
+  CORE --> ADAPTER["@pkh/adapter<br/>PlayerokService · GraphQL/WS · RateLimit · ContractGuard"]
+  CORE --> RQ["@pkh/plugin-retry-queue<br/>Leases · Heartbeat · DLQ"]
+  CORE --> AUTO["@pkh/plugin-automation<br/>OOP BasePlugin Suite · Stock Reserve"]
+  CORE --> AN["@pkh/plugin-analytics<br/>Gross / Fees / Net / Top Items"]
+  CORE --> TG["@pkh/plugin-telegram<br/>grammY · auto-retry · Controllers"]
+  CORE --> WEB["@pkh/plugin-web<br/>WebAuth · SseEventHub · Collectors · Widgets"]
 ```
 
-| Пакет | Описание |
-|---|---|
-| [`@pkh/core`](./packages/core) | Ядро Cordis 4, типы/энамы, типизированная шина событий, атомарное хранилище с мьютексом и идемпотентностью, маскирование секретов в логах, менеджер плагинов |
-| [`@pkh/adapter`](./packages/playerok) | `PlayerokService`, `MockPlayerokTransport` и `GraphQLPlayerokTransport` (HTTP APQ, multipart upload, `graphql-transport-ws`, catch-up, review polling, proxy) |
-| [`@pkh/plugin-retry-queue`](./packages/plugin-retry-queue) | Персистентная очередь повторов (`bot_data/retry_queue.json`) с экспоненциальным backoff, дедупликацией и Dead-Letter Queue (DLQ) с алертами в Telegram |
-| [`@pkh/plugin-automation`](./packages/plugin-automation) | 9 независимых плагинов автоматизации с `try/catch`-изоляцией, идемпотентностью и автоматическим fallback в очередь повторов |
-| [`@pkh/plugin-telegram`](./packages/plugin-telegram) | Полноценный Telegram-интерфейс на `grammY` с пагинацией, фильтрами, FSM, Setup Mode, управлением DLQ и `addComposer()` |
-| [`@pkh/app`](./packages/app) | Точка входа, Setup Mode с авто-перепроверкой и CLI `pkh` |
+| Пакет | Ответственность | Ключевые классы |
+|---|---|---|
+| `@pkh/core` | Ядро Cordis 4, YAML-конфиг, песочница, SDK расширений | `StorageService`, `YamlConfigManager`, `CredentialsStore`, `ProfilePatchLoader`, `ExtensionRegistryService`, `BasePlugin`, `PluginManagerService`, `PluginSandbox`, `AuditService` |
+| `@pkh/adapter` | Транспорт PlayerOK (HTTP APQ + `graphql-transport-ws` + Mock) | `PlayerokService`, `GraphQLPlayerokTransport`, `ContractDriftGuard`, `OutboundMetricsTracker`, `TokenBucket` |
+| `@pkh/plugin-automation` | Бизнес-автоматизация на `BasePlugin` и `Service` | `AutoDeliveryService`, `AutoRestoreService`, `AutoBumpService`, `AutoWithdrawalService`, `OrdersCachePlugin`, `BlacklistGuardPlugin`, `ChatMessagesPlugin`, `AutoCompletePlugin`, `NotificationsPlugin` |
+| `@pkh/plugin-retry-queue` | Персистентная очередь повторов и DLQ | `RetryQueueService` |
+| `@pkh/plugin-analytics` | Финансовая аналитика (выручка, комиссии, чистая прибыль, выводы) | `AnalyticsService` |
+| `@pkh/plugin-telegram` | Панель управления и уведомления в Telegram | `TelegramService`, `TelegramAccessController`, `TelegramFsmHandler`, `TelegramSystemPanelController` |
+| `@pkh/plugin-web` | Read-only дашборд, SSE, `/metrics`, виджеты плагинов | `WebDashboardService`, `WebAuthManager`, `SseEventHub`, `DashboardDataCollector` |
+| `@pkh/app` | CLI, бутстрап, диагностика и 3-режимный мастер настройки | `SetupWizard`, `WebSetupServer`, `SetupPresetCatalog`, `createApplication` |
 
 ---
 
-## 🚀 Быстрый старт
+## Быстрый старт
 
-Требуется **Node.js ≥ 20** и **pnpm**.
+### Требования
+- **Node.js >= 22.12** (LTS 22 или 24)
+- **pnpm** (активируется через `corepack enable`)
+
+### Установка и сборка
 
 ```bash
-git clone https://github.com/princeofscale/playerokharness.git
-cd playerokharness
-
 pnpm install
 pnpm build
-pnpm test
 ```
 
-### Безопасная демонстрация (без реального аккаунта и сети)
+### Первый запуск и мастер настройки
 
 ```bash
-pnpm pkh start --simulate --plugins-dir ./plugins-example
-```
-
-Симуляция прогонит полный сквозной сценарий: входящее сообщение → приветствие → `!продавец` → новая сделка → внешний плагин → авто-выдача со списанием остатка → авто-подтверждение → авто-восстановление.
-
-### Первичная настройка и боевой запуск
-
-```bash
-# Интерактивный мастер настройки
+# Интерактивный выбор режима настройки (CLI / Web localhost / Telegram)
 pnpm pkh setup
 
-# Проверка конфигурации и окружения
-pnpm pkh doctor
-
-# Запуск
-pnpm pkh start
+# Или сразу конкретный режим:
+pnpm pkh setup --mode cli
+pnpm pkh setup --mode web --setup-port 8788
+pnpm pkh setup --mode telegram
 ```
 
-> Секреты можно не хранить в `bot_settings/config.json` — используйте переменные окружения из [`.env.example`](./.env.example) (`PKH_TELEGRAM_TOKEN`, `PKH_PLAYEROK_COOKIES` и др.).
-
-### Read-only веб-панель (опционально)
-
-Встроенный HTTP-дашборд без единой внешней зависимости (`node:http` + SSE): статус
-аккаунта, кэш сделок, аналитика по выручке (`/analytics`), очередь повторов с DLQ,
-хвост логов и живой поток событий с реплеем по `Last-Event-ID` (после переподключения
-браузер не теряет события, которые пришли, пока вкладка была закрыта).
+### Запуск бота
 
 ```bash
-# включить (по умолчанию 127.0.0.1:8787, токен из PKH_WEB_TOKEN)
-pnpm pkh start --web --web-port 8787 --web-token "$(openssl rand -hex 24)"
+# Обычный запуск
+pnpm pkh start
 
-# либо через окружение
-PKH_WEB_ENABLED=true PKH_WEB_TOKEN=secret pnpm pkh start
+# Запуск с конкретным профилем (profiles/prod/pkh.patch.yaml)
+pnpm pkh start --profile prod
+
+# Демо-прогон без реальных сетевых запросов
+pnpm pkh start --dry-run --simulate --no-telegram
 ```
 
-Откройте `http://127.0.0.1:8787/?token=<токен>` один раз — дальше токен живёт в
-`httpOnly`-cookie. На не-loopback адрес панель **откажется** стартовать без токена.
+---
 
-### Установка как системный сервис
+## Структура конфигурации
 
-- **Linux (systemd + глобальная команда `pkh`)**: `sudo ./scripts/install.sh`
-- **macOS**: двойной клик по [`scripts/start_mac.command`](./scripts/start_mac.command)
-- **Windows**: [`scripts/start.bat`](./scripts/start.bat)
+```text
+<dataDir>/
+├── settings.yaml                  # Структурные настройки (можно хранить/шарить)
+├── .credentials.yaml              # Секреты (chmod 0600, в .gitignore)
+├── profiles/
+│   └── prod/
+│       └── pkh.patch.yaml         # Профильный overlay поверх settings.yaml
+├── bot_settings/                  # Правила автовыдачи, шаблоны, ЧС, биндинги
+├── bot_data/                      # Кэш сделок, очередь повторов, аудит, хэши плагинов
+└── plugins/                       # Внешние .mjs/.js плагины
+```
+
+Полезные команды конфигурации и диагностики:
+
+```bash
+pnpm pkh config dump [--profile prod]   # Скомпилированный YAML-конфиг (секреты скрыты)
+pnpm pkh config path                    # Пути к файлам конфигурации
+pnpm pkh config profiles                # Список доступных профилей
+pnpm pkh doctor [--json]                # Офлайн-диагностика готовности и целостности
+```
+
+> При обновлении со старых версий файл `bot_settings/config.json` автоматически мигрирует в `settings.yaml` + `.credentials.yaml` при первом чтении.
 
 ---
 
-## ⌨️ Команды CLI (`pkh`)
+## Создание собственных плагинов (Plugin SDK)
 
-| Команда | Назначение |
-|---|---|
-| `pkh start` | Запустить PlayerOK Harness |
-| `pkh start --dry-run` | Запуск с `MockPlayerokTransport` (можно подключить реальный Telegram) |
-| `pkh start --simulate` | Прогнать встроенную сквозную симуляцию и завершиться |
-| `pkh setup` | Интерактивная настройка токена Telegram, Cloudflare Worker URL, прокси и cookies |
-| `pkh doctor` | Диагностика Node.js, файлов, токенов, cookies и авторизованных владельцев |
-| `pkh plugins` | Список установленных внешних плагинов |
-| `pkh import-config --from <dir>` | Импорт и Zod-валидация JSON-конфигов из внешнего каталога |
+Сгенерируйте готовый OOP-плагин одной командой:
 
-Глобальные флаги: `--data-dir <path>`, `--plugins-dir <path>`, `--no-telegram`,
-`--web`, `--web-port <port>`, `--web-host <host>`, `--web-token <token>`, `-h / --help`.
+```bash
+pnpm pkh plugins create vip-helper
+```
 
----
-
-## 🔌 Разработка плагинов
-
-Положите `.mjs` файл в каталог `plugins/` или отправьте его прямо в Telegram (**🔌 Плагины → ➕ Установить плагин**). Плагин автоматически получает доступ к типизированным событиям и сервисам Cordis:
+Пример плагина на базе `BasePlugin` ([plugins-example/hello-plugin.mjs](./plugins-example/hello-plugin.mjs)):
 
 ```js
+import { BasePlugin, z } from '@pkh/core';
+
 export const meta = {
-  id: 'hello-plugin',
-  name: 'Hello Plugin',
+  id: 'vip-helper',
+  name: 'VIP Helper',
   version: '1.0.0',
-  description: 'Отвечает на !ping и логирует новые сделки',
 };
 
-export const inject = ['playerok'];
+export const Config = z.object({
+  greeting: z.string().default('Привет, VIP-покупатель!'),
+});
 
-export function apply(ctx) {
-  const log = ctx.logger('plugin.hello');
+export default class VipHelperPlugin extends BasePlugin {
+  static meta = meta;
+  static inject = ['playerok'];
 
-  ctx.on('playerok/new-message', async (event) => {
-    if (event.message.text?.trim().toLowerCase() === '!ping') {
-      await ctx.playerok.sendMessage(event.chat.id, '🏓 Pong от внешнего плагина pkh!');
-    }
-  });
+  onStart() {
+    this.registerChatCommand({
+      trigger: '!vip',
+      description: 'VIP-приветствие',
+      handler: async ({ reply }) => reply(this.config.greeting),
+    });
 
-  ctx.on('playerok/new-deal', (event) => {
-    log.info(`Новая сделка #${event.deal.id} на ${event.deal.item.price}₽`);
-  });
+    this.registerDealHook({
+      id: 'vip-audit',
+      afterDelivery: (event, delivered) => {
+        this.log.info(`Сделка ${event.deal.id}: delivered=${delivered}`);
+      },
+    });
+
+    this.registerWebWidget({
+      id: 'vip-card',
+      title: 'VIP Helper',
+      render: () => ({ summary: this.config.greeting, metrics: { status: 'ok' } }),
+    });
+
+    this.registerTelegramAction({
+      id: 'ping',
+      label: '🧩 VIP Helper: статус',
+      execute: () => '✅ VIP Helper работает!',
+    });
+  }
 }
 ```
 
-Полный пример — [`plugins-example/hello-plugin.mjs`](./plugins-example/hello-plugin.mjs).  
-Для добавления собственных команд и кнопок в Telegram используйте `ctx.telegram.addComposer(composer)`.
+Все зарегистрированные команды, хуки, виджеты и кнопки привязаны к `ctx.effect()` Cordis 4 и автоматически удаляются при выключении или горячей перезагрузке плагина. См. также пример внешнего канала уведомлений [plugins-example/webhook-notifier.mjs](./plugins-example/webhook-notifier.mjs) (Discord / Slack / Webhook).
 
 ---
 
-## 🛡️ Надёжность и безопасность
+## SQLite WAL, Web Admin Panel, Backup, Cron и Docker
 
-- **Изоляция прав плагинов (`plugins.trusted`)**: внешние плагины по умолчанию запускаются в ограниченном контексте — без доступа к сырым секретам (`token`, `cookies`, `password`) и критичным сервисам (`autoWithdrawal`, `access`, `lock`). Доверенные плагины явно перечисляются в `config.plugins.trusted`.
-- **Строгая валидация конфигов (Zod) и обязательные плагины (`plugins.required`)**: плагины могут экспортировать `Config = z.object(...)`, а `TelegramService` и `verifyRequiredPlugins()` валидируют параметры до старта и громко сообщают об ошибке.
-- **Безопасные асинхронные эффекты и таймеры**: `safeEffect()` и `safeInterval()` гарантируют логирование и проброс ошибок инициализации (защита от тихого падения async-эффектов) и автоматический `clearInterval`/cleanup при выгрузке.
-- **Идемпотентность и мьютексы**: `StorageService.runExclusive()` сериализует конкурентные записи; `idempotency.json` гарантирует, что дублирующиеся события `NEW_DEAL` никогда не спишут товар дважды.
-- **Изоляция ошибок и персистентная очередь повторов (`@pkh/plugin-retry-queue`)**: каждый обработчик событий обёрнут в `try/catch`, а сбои API при авто-выдаче, авто-подтверждении, авто-возврате ЧС, восстановлении и поднятии автоматически попадают в персистентную очередь с экспоненциальным backoff и Dead-Letter Queue (DLQ) с алертами и ручным перезапуском из Telegram.
-- **Маскирование секретов**: `LogSinkService` автоматически заменяет токены Telegram, cookies, Bearer-токены и пароли на `[REDACTED]` перед выводом в консоль и файл логов.
-- **Атомарная запись и бэкапы**: запись конфигов идёт через временный файл + `fsync` + `rename`; повреждённый JSON сохраняется в `.bak` и автоматически восстанавливается по Zod-схеме.
-- **Корректная работа с API**: транспорт использует стандартные HTTP/WebSocket-запросы без обхода антибот-защит; при получении challenge-страницы поднимается `BotCheckDetectedError` и активируется Setup Mode.
+- **Встроенный `node:sqlite` WAL (`storage.backend: sqlite`)** — ACID-транзакции без нативной компиляции (`node-gyp`). Перенести существующие JSON-хранилища:
+  ```bash
+  pnpm pkh migrate sqlite
+  pnpm pkh start --storage sqlite
+  ```
+- **Web Admin Panel (`/admin`)** — интерактивное управление переключателями автоматизации, плагинами, правилами авто-выдачи, чёрным списком и Dead-Letter Queue с CSRF-защитой, строгим CSP (`nonce` + `require-trusted-types-for 'script'`), нативными `<dialog>` и тостами `popover="manual"`.
+- **Telegram `/wizard` + `@grammyjs/transformer-throttler`** — пошаговый мастер настройки прямо в Telegram-чате + защита от flood-лимитов API.
+- **CLI на `citty` (`config validate`, `config diff`, `backup create/restore`)**:
+  ```bash
+  pnpm pkh config validate --json
+  pnpm pkh config diff --profile prod
+  pnpm pkh backup create [--include-credentials]
+  pnpm pkh backup restore --from ./backups/pkh-backup-....pkhbackup.gz
+  ```
+- **Cron-планировщик (`ctx.scheduler` на `croner`)**, **hot-reload конфига (`ConfigWatcher`)** и **структурные JSON-логи (`pino`, `logs.format: json` / `PKH_LOG_FORMAT=json`)** с автоматическим редактированием секретов.
+- **Docker & Compose** — multi-stage [Dockerfile](./Dockerfile) (`node:22-alpine`, non-root, `HEALTHCHECK` на `/healthz`) и [docker-compose.yml](./docker-compose.yml):
+  ```bash
+  docker compose up -d --build
+  ```
 
 ---
 
-## 🧪 Проверка качества
+## Разработка и CI
 
 ```bash
-pnpm lint       # ESLint (для packages/*/src включён type-aware прогон:
-                # no-floating-promises / no-misused-promises)
-pnpm build      # Сборка всех 6 пакетов
-pnpm typecheck  # Строгая проверка типов (tsc --noEmit)
-pnpm test       # Vitest: unit + integration + локальный HTTP/WS-сервер (46 тестов)
+pnpm clean
+pnpm build
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm test:coverage
 ```
 
-> `pnpm test` исполняет собранный `dist/`, поэтому перед локальным прогоном нужен
-> `pnpm build` (CI делает это сам).
+GitHub Actions (`.github/workflows/ci.yml`) автоматически проверяет холодный `build`, `lint`, `typecheck`, весь тестовый набор Vitest с coverage, аудит зависимостей и CLI smoke-тесты на **Node 22** и **Node 24**. Релизный workflow (`.github/workflows/release.yml`) по тегу `v*` собирает архив и `SHA256SUMS.txt`. Для pre-commit хуков настроен `simple-git-hooks` (`pnpm lint && pnpm typecheck`).
 
-Результаты архитектурного ревью, известные остаточные риски и план развития:
-[docs/ROADMAP.md](./docs/ROADMAP.md).
+## Лицензия
 
----
-
-## 📄 Лицензия
-
-Распространяется под лицензией [MIT](./LICENSE).
+MIT — см. [LICENSE](./LICENSE).

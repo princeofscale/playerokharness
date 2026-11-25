@@ -94,7 +94,7 @@ describe('operator journey: sale -> delivery -> analytics -> dashboard', () => {
     // 5. The action landed in the audit trail, and the dashboard reads the real service.
     const audit = app.ctx.get('audit', false);
     expect(audit).toBeTruthy();
-    const entries = audit.list({ limit: 50 }) as Array<{ action: string; details?: { dealId?: string } }>;
+    const entries = audit!.list({ limit: 50 });
     const delivered = entries.find(
       (entry) => entry.action === 'delivery.sent' && entry.details?.dealId === 'deal-journey-1',
     );
@@ -116,6 +116,52 @@ describe('operator journey: sale -> delivery -> analytics -> dashboard', () => {
     expect(metricsBody).toContain('pkh_up 1');
     expect(metricsBody).toContain('pkh_deals_revenue_rub');
     expect(metricsBody).not.toContain('NaN');
+
+    await app.stop();
+  });
+});
+
+describe('replayed deal event', () => {
+  it('delivers one key and writes one audit record when the same NEW_DEAL arrives twice', async () => {
+    const app = await createApplication({
+      dataDir: makeTempDir(),
+      dryRun: true,
+      transport: new MockPlayerokTransport(),
+      enableTelegram: false,
+      enableTimers: false,
+      enableInstanceLock: false,
+      silentConsole: true,
+    });
+
+    app.ctx.storage.set('auto_deliveries', [
+      { keyphrases: ['Steam Key'], piece: true, goods: ['REPLAY-KEY-1', 'REPLAY-KEY-2'] },
+    ]);
+
+    await app.start();
+    const mock = app.ctx.playerok.transport as MockPlayerokTransport;
+    const params = {
+      dealId: 'deal-replayed',
+      buyer: { id: 'buyer-replay', username: 'buyer_replay' },
+      itemId: SEED_ITEM,
+    };
+
+    await mock.simulateNewDeal(params);
+    await sleep(60);
+    // A WS reconnect replay / duplicate webhook: same deal id, second event.
+    await mock.simulateNewDeal(params);
+    await sleep(80);
+
+    const sent = mock.sentMessages.map((message) => message.text ?? '').join('\n');
+    expect(sent.split('REPLAY-KEY-1').length - 1).toBe(1);
+    expect(sent).not.toContain('REPLAY-KEY-2');
+    expect(app.ctx.storage.getAutoDeliveries()[0]?.goods).toEqual(['REPLAY-KEY-2']);
+
+    const audit = app.ctx.get('audit', false);
+    expect(audit).toBeTruthy();
+    const sentRecords = audit!.list({ limit: 100 }).filter(
+      (entry) => entry.action === 'delivery.sent' && entry.details?.dealId === 'deal-replayed',
+    );
+    expect(sentRecords).toHaveLength(1);
 
     await app.stop();
   });

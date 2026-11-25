@@ -10,8 +10,9 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [20, 22]
+        node-version: [22, 24]
 
     steps:
       - name: Checkout repository
@@ -29,24 +30,35 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Lint
-        run: pnpm lint
-
       - name: Clean (cold build, no stale tsbuildinfo)
         run: pnpm clean
 
       - name: Build
         run: pnpm build
 
+      - name: Lint
+        run: pnpm lint
+
       - name: Typecheck
         run: pnpm typecheck
 
-      - name: Test
-        run: pnpm test
+      - name: Test & Coverage
+        run: pnpm test:coverage
 
-      - name: CLI smoke (help, doctor, dry-run simulation)
+      - name: Dependency Audit (high/critical)
+        run: pnpm audit --audit-level=high
+        continue-on-error: true
+
+      - name: CLI smoke (help, config, backup, migrate sqlite, doctor, plugins create, dry-run simulation)
         run: |
           node packages/app/dist/cli.js --help > /dev/null
           TMPD=$(mktemp -d)
-          node packages/app/dist/cli.js doctor --data-dir "$TMPD"
+          node packages/app/dist/cli.js config dump --data-dir "$TMPD" > /dev/null
+          node packages/app/dist/cli.js config validate --json --data-dir "$TMPD" > /dev/null
+          node packages/app/dist/cli.js backup create --data-dir "$TMPD" --output "$TMPD/test.pkhbackup.gz"
+          node packages/app/dist/cli.js backup restore --from "$TMPD/test.pkhbackup.gz" --data-dir "$TMPD/restored"
+          node packages/app/dist/cli.js migrate sqlite --data-dir "$TMPD"
+          node packages/app/dist/cli.js doctor --json --data-dir "$TMPD" > /dev/null
+          node packages/app/dist/cli.js plugins create smoke-mod --data-dir "$TMPD"
           node packages/app/dist/cli.js start --dry-run --simulate --no-telegram --data-dir "$TMPD"
+          rm -rf "$TMPD"

@@ -23,5 +23,11 @@ export default defineConfig({
     environment: 'node',
     include: ['packages/*/test/**/*.test.ts', 'test/**/*.test.ts'],
     testTimeout: 15000,
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'json-summary'],
+      include: ['packages/*/dist/**/*.js'],
+      exclude: ['**/*.d.ts', '**/test/**'],
+    },
   },
 });
