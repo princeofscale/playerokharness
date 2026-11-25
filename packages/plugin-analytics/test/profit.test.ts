@@ -124,7 +124,7 @@ function readStoreFromDisk(dir: string): AnalyticsStore {
 }
 
 describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
-  it('counts a withdrawal event into withdrawn, lowers net and keeps gross/orders intact', async () => {
+  it('counts a withdrawal event into withdrawn while keeping net = gross - fees intact', async () => {
     expect(AnalyticsService.provide).toBe('analytics');
     const { ctx, analytics, dir } = await bootAnalytics();
 
@@ -146,7 +146,7 @@ describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
       gross: 1000,
       fees: 0,
       withdrawn: 250,
-      net: 750,
+      net: 1000,
       // Legacy fields stay exactly as they were before net profit existed.
       revenue: 1000,
       orders: 1,
@@ -156,7 +156,7 @@ describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
     });
 
     expect(analytics.getDailySeries(1, realNow)).toEqual([
-      { date: dayKey, revenue: 1000, orders: 1, net: 750 },
+      { date: dayKey, revenue: 1000, orders: 1, net: 1000 },
     ]);
 
     const bucket = readStore(ctx).days[dayKey];
@@ -199,7 +199,7 @@ describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
       gross: 1000,
       fees: 105,
       withdrawn: 300,
-      net: 595,
+      net: 895,
       revenue: 1000,
       orders: 1,
       completed: 0,
@@ -209,12 +209,12 @@ describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
 
     expect(analytics.getDailySeries(3, NOW)).toEqual([
       { date: '2026-03-13', revenue: 0, orders: 0, net: -100 },
-      { date: '2026-03-14', revenue: 0, orders: 0, net: -305 },
+      { date: '2026-03-14', revenue: 0, orders: 0, net: -5 },
       { date: '2026-03-15', revenue: 1000, orders: 1, net: 1000 },
     ]);
   });
 
-  it('ignores a replayed transaction id across the event and the API path', async () => {
+  it('deduplicates withdrawn across event and API while still capturing the withdrawal fee once', async () => {
     const { ctx, analytics } = await bootAnalytics();
 
     await ctx.parallel('withdrawal/requested', {
@@ -222,7 +222,7 @@ describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
       amount: 250,
       provider: 'SBP',
     });
-    // Same id again through the event and through every public entry point.
+    // Same id again through the event and through recordWithdrawal is a no-op.
     await ctx.parallel('withdrawal/requested', {
       transactionId: 'trx-dup',
       amount: 250,
@@ -231,16 +231,16 @@ describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
     expect(await analytics.recordWithdrawal({ transactionId: 'trx-dup', amount: 250 }, NOW)).toBe(
       false,
     );
-    expect(
-      await analytics.recordTransaction(
-        makeTransaction('trx-dup', {
-          operation: TransactionOperations.WITHDRAW,
-          value: 250,
-          fee: 10,
-        }),
-        NOW,
-      ),
-    ).toBe(false);
+    // Full transaction object carries the fee that the bare event lacked: count fee once,
+    // never double-count withdrawn.
+    const fullWithdrawTx = makeTransaction('trx-dup', {
+      operation: TransactionOperations.WITHDRAW,
+      value: 250,
+      fee: 10,
+    });
+    expect(await analytics.recordTransaction(fullWithdrawTx, NOW)).toBe(true);
+    // Replaying the full transaction object a second time is a complete no-op.
+    expect(await analytics.recordTransaction(fullWithdrawTx, NOW)).toBe(false);
 
     // A fee-bearing transaction replayed twice is counted once too.
     const feeTx = makeTransaction('trx-fee-1', { value: 1000, fee: 50 });
@@ -249,8 +249,8 @@ describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
 
     const summary = analytics.getSummary({ period: 'all', now: NOW });
     expect(summary.withdrawn).toBe(250);
-    expect(summary.fees).toBe(50);
-    expect(summary.net).toBe(-300);
+    expect(summary.fees).toBe(60);
+    expect(summary.net).toBe(-60);
 
     const markers = readStore(ctx).seenDeals.filter(
       (marker) => marker === transactionMarker('trx-dup'),
@@ -309,8 +309,24 @@ describe('@pkh/plugin-analytics profit (fees, withdrawals, net)', () => {
     const day = analytics.getSummary({ period: 'day', now: NOW });
     expect(day).toMatchObject({ gross: 400, fees: 40, withdrawn: 0, net: 360, orders: 1 });
     const week = analytics.getSummary({ period: 'week', now: NOW });
-    expect(week).toMatchObject({ gross: 1000, fees: 40, withdrawn: 100, net: 860, orders: 2 });
+    expect(week).toMatchObject({ gross: 1000, fees: 40, withdrawn: 100, net: 960, orders: 2 });
     expect(analytics.getSummary({ period: 'all', now: NOW })).toEqual(week);
-    expect(week.net).toBe(week.gross - week.fees - week.withdrawn);
+    expect(week.net).toBe(week.gross - week.fees);
+  });
+
+  it('skips records older than the 400-day retention window instead of attributing them to today', async () => {
+    const { analytics } = await bootAnalytics();
+    const ancient = daysAgo(450);
+
+    expect(await analytics.recordNewDeal(makeDeal('ancient-deal', { price: 999, createdAt: ancient }), NOW)).toBe(false);
+    expect(
+      await analytics.recordTransaction(makeTransaction('ancient-tx', { value: 500, fee: 50, createdAt: ancient }), NOW),
+    ).toBe(false);
+
+    const summary = analytics.getSummary({ period: 'all', now: NOW });
+    expect(summary.orders).toBe(0);
+    expect(summary.gross).toBe(0);
+    expect(summary.fees).toBe(0);
+    expect(summary.net).toBe(0);
   });
 });

@@ -1,4 +1,11 @@
-import { ItemDealStatuses, type CachedOrder, type CachedOrders, type Context } from '@pkh/core';
+import {
+  BasePlugin,
+  ItemDealStatuses,
+  type CachedOrder,
+  type CachedOrders,
+  type Context,
+  type DealEvent,
+} from '@pkh/core';
 import '@pkh/adapter';
 
 export interface OrdersStatsSummary {
@@ -63,54 +70,53 @@ export function computeOrdersStats(
   return summary;
 }
 
-export const ordersCachePlugin = {
-  name: 'automation:orders-cache',
-  inject: ['storage', 'playerok'],
-  apply(ctx: Context): void {
-    const log = ctx.logger('automation.orders');
+/** OOP Cordis plugin caching incoming deals and status transitions with 180-day retention. */
+export class OrdersCachePlugin extends BasePlugin {
+  static inject = ['storage', 'playerok'];
+  static meta = { id: 'automation:orders-cache', name: 'OrdersCachePlugin' };
 
-    ctx.on('playerok/new-deal', async (event) => {
-      try {
-        if (event.deal.user.id === ctx.playerok.account?.id) return;
+  constructor(ctx: Context) {
+    super(ctx, {}, 'automation.orders');
+  }
 
-        const entry: CachedOrder = {
-          id: event.deal.id,
-          price: event.deal.item.price,
-          status: event.deal.status,
-          date: new Date().toISOString(),
-          item_id: event.deal.item.id,
-          item_name: event.deal.item.name,
-        };
-        await ctx.storage.runExclusive('cached_orders', () => {
-          ctx.storage.update<CachedOrders>('cached_orders', (orders) => {
-            orders[entry.id] = entry;
-            // Bounded retention: without it the file and every getCachedOrders() parse
-            // grow for the whole lifetime of the shop.
-            const cutoff = Date.now() - 180 * 24 * 60 * 60 * 1000;
-            for (const [id, cached] of Object.entries(orders)) {
-              const ts = Date.parse(cached.date);
-              if (Number.isNaN(ts) || ts < cutoff) delete orders[id];
-            }
-          });
-        });
-      } catch (err) {
-        log.error(`Ошибка кэширования сделки: ${err instanceof Error ? err.message : String(err)}`);
-      }
+  protected onStart(): void {
+    this.on('playerok/new-deal', (event) => this.handleNewDeal(event));
+    this.on('playerok/deal-status-changed', (event) => this.handleStatusChanged(event));
+  }
+
+  private async handleNewDeal(event: DealEvent): Promise<void> {
+    if (event.deal.user.id === this.ctx.playerok.account?.id) return;
+
+    const entry: CachedOrder = {
+      id: event.deal.id,
+      price: event.deal.item.price,
+      status: event.deal.status,
+      date: new Date().toISOString(),
+      item_id: event.deal.item.id,
+      item_name: event.deal.item.name,
+    };
+    await this.ctx.storage.runExclusive('cached_orders', () => {
+      this.ctx.storage.update<CachedOrders>('cached_orders', (orders) => {
+        orders[entry.id] = entry;
+        const cutoff = Date.now() - 180 * 24 * 60 * 60 * 1000;
+        for (const [id, cached] of Object.entries(orders)) {
+          const ts = Date.parse(cached.date);
+          if (Number.isNaN(ts) || ts < cutoff) delete orders[id];
+        }
+      });
     });
+  }
 
-    ctx.on('playerok/deal-status-changed', async (event) => {
-      try {
-        if (event.deal.user.id === ctx.playerok.account?.id) return;
-        await ctx.storage.runExclusive('cached_orders', () => {
-          ctx.storage.update<CachedOrders>('cached_orders', (orders) => {
-            if (orders[event.deal.id]) {
-              orders[event.deal.id].status = event.deal.status;
-            }
-          });
-        });
-      } catch (err) {
-        log.error(`Ошибка обновления статуса заказа: ${err instanceof Error ? err.message : String(err)}`);
-      }
+  private async handleStatusChanged(event: DealEvent): Promise<void> {
+    if (event.deal.user.id === this.ctx.playerok.account?.id) return;
+    await this.ctx.storage.runExclusive('cached_orders', () => {
+      this.ctx.storage.update<CachedOrders>('cached_orders', (orders) => {
+        if (orders[event.deal.id]) {
+          orders[event.deal.id].status = event.deal.status;
+        }
+      });
     });
-  },
-};
+  }
+}
+
+export const ordersCachePlugin = OrdersCachePlugin;

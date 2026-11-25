@@ -420,7 +420,7 @@ describe('@pkh/plugin-web', () => {
 
   it('is importable as a plain Cordis component', async () => {
     expect(webDashboardPlugin.name).toBe('pkh:web');
-    expect(webDashboardPlugin.inject).toEqual(['storage']);
+    expect(webDashboardPlugin.inject).toEqual(['storage', 'playerok', 'plugins']);
     expect(typeof webDashboardPlugin.apply).toBe('function');
 
     const ctx = new Context();

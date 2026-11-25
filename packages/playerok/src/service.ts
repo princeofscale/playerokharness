@@ -2,6 +2,7 @@ import {
   Context,
   EventTypes,
   ItemStatuses,
+  safeInterval,
   Service,
   type AccountInfo,
   type Chat,
@@ -98,25 +99,28 @@ export class PlayerokService extends Service {
       this.transport = this.buildLiveTransport();
     }
 
+    if (config.enableMaintenanceLoops !== false) {
+      safeInterval(
+        ctx,
+        async () => {
+          if (this.account) await this.refreshAccount();
+        },
+        30 * 60 * 1000,
+        'playerok:refreshAccount',
+      );
+
+      safeInterval(
+        ctx,
+        async () => {
+          if (this.account) await this.checkBanned();
+        },
+        15 * 60 * 1000,
+        'playerok:checkBanned',
+      );
+    }
+
     ctx.effect(() => {
-      let refreshTimer: NodeJS.Timeout | undefined;
-      let banTimer: NodeJS.Timeout | undefined;
-
-      if (config.enableMaintenanceLoops !== false) {
-        refreshTimer = setInterval(() => {
-          if (this.account) void this.refreshAccount();
-        }, 30 * 60 * 1000);
-        refreshTimer.unref?.();
-
-        banTimer = setInterval(() => {
-          if (this.account) void this.checkBanned();
-        }, 15 * 60 * 1000);
-        banTimer.unref?.();
-      }
-
       return async () => {
-        if (refreshTimer) clearInterval(refreshTimer);
-        if (banTimer) clearInterval(banTimer);
         await this.stopListening();
         await this.transport.close();
       };

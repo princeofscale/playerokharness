@@ -6,6 +6,7 @@ import {
   itemMatchesBinding,
   ItemStatuses,
   PriorityTypes,
+  safeInterval,
   Service,
   type DataField,
   type DataReplacementRule,
@@ -109,15 +110,16 @@ export class AutoRestoreService extends Service {
 
     if (config.enableTimer !== false) {
       const interval = config.expiredCheckIntervalMs ?? 45_000;
-      ctx.effect(() => {
-        const timer = setInterval(() => {
+      safeInterval(
+        ctx,
+        async () => {
           if (ctx.storage.getConfig().playerok.auto_restore_items.expired) {
-            void this.restoreExpiredItems();
+            await this.restoreExpiredItems();
           }
-        }, interval);
-        timer.unref?.();
-        return () => clearInterval(timer);
-      }, 'autoRestore:expiredTimer');
+        },
+        interval,
+        'autoRestore:expiredTimer',
+      );
     }
   }
 

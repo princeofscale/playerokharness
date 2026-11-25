@@ -15,8 +15,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@pkh/core": "workspace:*",
+    "@grammyjs/auto-retry": "^2.0.2",
+    "@grammyjs/transformer-throttler": "^1.2.1",
     "@pkh/adapter": "workspace:*",
+    "@pkh/core": "workspace:*",
     "@pkh/plugin-automation": "workspace:*",
     "@pkh/plugin-retry-queue": "workspace:*",
     "cordis": "4.0.0-rc.13",

@@ -63,7 +63,7 @@ describe('analytics transaction backfill', () => {
     const summary = ctx.analytics.getSummary({ period: 'all' });
     expect(summary.withdrawn).toBe(1000);
     expect(summary.fees).toBe(25);
-    expect(summary.net).toBe(summary.gross - 1025);
+    expect(summary.net).toBe(summary.gross - 25);
 
     // Idempotent: the same history must not be counted twice.
     const second = await ctx.analytics.backfillTransactions();

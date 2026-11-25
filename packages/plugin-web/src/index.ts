@@ -1,11 +1,16 @@
 import type { Context } from '@pkh/core';
 import { type WebDashboardConfig, WebDashboardService } from './service.js';
 
+export * from './admin-controller.js';
+export * from './admin-render.js';
 export * from './analytics.js';
 export * from './audit.js';
+export * from './auth.js';
+export * from './collectors.js';
 export * from './metrics.js';
 export * from './render.js';
 export * from './service.js';
+export * from './sse-hub.js';
 
 /**
  * Plain Cordis component wrapper, so the dashboard can be mounted from a plugin
@@ -13,7 +18,7 @@ export * from './service.js';
  */
 export const webDashboardPlugin = {
   name: 'pkh:web',
-  inject: ['storage'],
+  inject: ['storage', 'playerok', 'plugins'],
   apply(ctx: Context, config: WebDashboardConfig = {}): void {
     ctx.use(WebDashboardService, config);
   },

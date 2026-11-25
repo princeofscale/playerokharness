@@ -1185,7 +1185,7 @@ describe('system panel: audit trail', () => {
     const { ctx, router } = await createSystemHarness();
     try {
       await ctx.use(StubAuditService, auditRecords);
-      const stub = ctx.get('audit', false) as StubAuditService;
+      const stub = ctx.get('audit', false) as unknown as StubAuditService;
       expect(stub).toBeInstanceOf(StubAuditService);
 
       const fresh = await dispatch(router, 'sys:audit:0');
@@ -1212,7 +1212,7 @@ describe('system panel: audit trail', () => {
     const { ctx, router } = await createSystemHarness();
     try {
       await ctx.use(StubAuditService, auditRecords);
-      const stub = ctx.get('audit', false) as StubAuditService;
+      const stub = ctx.get('audit', false) as unknown as StubAuditService;
 
       const ask = await dispatch(router, 'sys:audit_clear');
       expect(ask.staleAnswers).toEqual([]);

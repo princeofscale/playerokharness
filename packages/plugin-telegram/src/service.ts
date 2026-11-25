@@ -1,5 +1,7 @@
 import https from 'node:https';
-import { Bot, Composer, InlineKeyboard, InputFile, type Context as GrammyContext } from 'grammy';
+import { autoRetry } from '@grammyjs/auto-retry';
+import { apiThrottler } from '@grammyjs/transformer-throttler';
+import { Bot, Composer, InlineKeyboard, type Context as GrammyContext } from 'grammy';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import {
   Context,
@@ -9,16 +11,7 @@ import {
   ItemStatuses,
   normalizeCustomApiUrl,
   OWNER_PREFIX,
-  parseDayTime,
-  parseItemRef,
   Service,
-  type AutoDeliveryRule,
-  type BoundItem,
-  type CustomCommandsSettings,
-  type DataReplacementRule,
-  type FastReply,
-  type IncludeExcludeSettings,
-  type MessagesSettings,
   type NotificationPayload,
   type SellerCallPayload,
   type SetupProblem,
@@ -27,7 +20,6 @@ import '@pkh/adapter';
 import '@pkh/plugin-automation';
 import '@pkh/plugin-retry-queue';
 import type { StatsPeriod } from '@pkh/plugin-automation';
-import { PASSWORD_MAX_ATTEMPTS, PASSWORD_WINDOW_MS, PasswordAttemptLimiter } from './auth-rate-limit.js';
 import { CALLBACK_DATA_MAX_BYTES, STALE_CALLBACK_TEXT, fitCallback, readCallbackValue } from './callbacks.js';
 import {
   InputStateStore,
@@ -35,11 +27,12 @@ import {
   type BindingStoreKey,
   type PendingInput,
 } from './fsm.js';
+import { TelegramAccessController } from './handlers/access-controller.js';
+import { TelegramFsmHandler } from './handlers/fsm-handler.js';
+import { TelegramSettingsRouter } from './handlers/settings-router.js';
+import { TelegramSetupWizardController } from './handlers/setup-wizard.js';
+import { TelegramSystemPanelController } from './handlers/system-panel.js';
 import {
-  renderAuditClearConfirm,
-  renderAuditLog,
-  renderBindingsList,
-  renderBlacklist,
   renderBumpPositions,
   renderBumpSettings,
   renderChatDetail,
@@ -48,63 +41,33 @@ import {
   renderCompleteSettings,
   renderConfigsMenu,
   renderConnectionSettings,
-  renderDataReplacementDetail,
-  renderDataReplacementList,
   renderDealDetail,
   renderDealsList,
-  renderDeliveriesList,
-  renderDeliveryDetail,
   renderFastRepliesList,
   renderItemDetail,
   renderItemsList,
   renderLogs,
   renderMainMenu,
-  renderMessageDetail,
   renderMessagesList,
   renderModulesList,
   renderNotificationsSettings,
   renderOtherSettings,
-  renderPluginIntegrity,
   renderProfile,
   renderRestoreSettings,
   renderRetryQueue,
   renderReviewsList,
-  renderRuntimeHealth,
   renderSetupMode,
   renderSignedUsers,
   renderStats,
-  renderSystemMenu,
-  renderSystemNotice,
   renderTransactionsList,
   renderUpdatesMenu,
-  renderWithdrawalCards,
-  renderWithdrawalSbpBanks,
   renderWithdrawalSettings,
   toGrammyKeyboard,
   type RenderedView,
 } from './keyboards.js';
-import {
-  auditPageLimit,
-  auditTotalOf,
-  buildAuditPage,
-  describeError,
-  readPluginIntegrity,
-  retryQueueHealth,
-  type AuditLogLike,
-  type RetryQueueLike,
-  type RuntimeHealthSnapshot,
-} from './system.js';
 
 /** Ограничение на размер файла, скачиваемого из Telegram (защита от роста памяти). */
 const MAX_TELEGRAM_FILE_BYTES = 25 * 1024 * 1024;
-
-/**
- * Shown instead of the audit screen when no audit service is mounted. The trail is an
- * optional integration: the rest of the panel (integrity, health, every other screen)
- * must keep working without it.
- */
-const AUDIT_MISSING_TEXT =
-  'Сервис аудита не подключён, поэтому история действий бота недоступна. Подключите модуль аудита — остальные экраны раздела «Система» работают без него.';
 
 /**
  * Every callback `section` the router understands. `noop` is short-circuited by the
@@ -145,23 +108,13 @@ export const CALLBACK_SECTIONS = [
   'fsm',
   'web',
   'sys',
+  'ext',
+  'wiz',
 ] as const;
 
 export function isKnownCallbackSection(data: string): boolean {
   const section = data.split(':', 1)[0] ?? '';
   return (CALLBACK_SECTIONS as readonly string[]).includes(section);
-}
-
-/**
- * Builds before the callback registry percent-encoded the command name, so a button already
- * sitting in a chat history still carries '%21help' instead of '!help'.
- */
-function decodeLegacyCommandKey(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
 }
 
 export interface TelegramServiceConfig {
@@ -241,13 +194,53 @@ export class TelegramService extends Service {
   private readonly floatMessageIds = new Map<number, number>(); // chatId -> last floating menu messageId
   private onSetupLaunch?: () => Promise<SetupProblem | null>;
   private readonly proxyAgent: HttpsProxyAgent<string> | undefined;
-  private readonly passwordLimiter = new PasswordAttemptLimiter();
+  private readonly accessController: TelegramAccessController;
+  private readonly fsmHandler: TelegramFsmHandler;
+  private readonly systemPanel: TelegramSystemPanelController;
+  private readonly settingsRouter: TelegramSettingsRouter;
+  private readonly setupWizard: TelegramSetupWizardController;
   private running = false;
 
   constructor(ctx: Context, config: TelegramServiceConfig = {}) {
     super(ctx, 'telegram');
     this.log = ctx.logger('telegram');
     this.onSetupLaunch = config.onSetupLaunch;
+    this.accessController = new TelegramAccessController(
+      ctx,
+      this.log,
+      this.fsm,
+      (gctx, view, edit) => this.showView(gctx, view, edit),
+    );
+    this.fsmHandler = new TelegramFsmHandler({
+      ctx,
+      fsm: this.fsm,
+      getPlayerok: () => this.playerok,
+      getAutoBump: () => this.autoBump,
+      showView: (gctx, view, edit) => this.showView(gctx, view, edit),
+    });
+    this.systemPanel = new TelegramSystemPanelController(
+      ctx,
+      this.log,
+      (gctx, view, edit) => this.showView(gctx, view, edit),
+    );
+    this.settingsRouter = new TelegramSettingsRouter({
+      ctx,
+      fsm: this.fsm,
+      getPlayerok: () => this.playerok,
+      getAutoBump: () => this.autoBump,
+      getUpdater: () => this.updater,
+      getLogSink: () => this.logSink,
+      showView: (gctx, view, edit) => this.showView(gctx, view, edit),
+      resolveCallbackValue: (gctx, prefix, raw) => this.resolveCallbackValue(gctx, prefix, raw),
+      resolveCallbackPair: (gctx, prefix, a2, a3) => this.resolveCallbackPair(gctx, prefix, a2, a3),
+      redactSnapshot: (snapshot) => redactSnapshotSecrets(snapshot),
+    });
+    this.setupWizard = new TelegramSetupWizardController({
+      ctx,
+      fsm: this.fsm,
+      getPlayerok: () => this.ctx.get('playerok', false),
+      showView: (gctx, view, edit) => this.showView(gctx, view, edit),
+    });
 
     const tgApi = ctx.storage.getConfig().telegram.api;
     const token = config.token ?? tgApi.token;
@@ -258,7 +251,7 @@ export class TelegramService extends Service {
     if (token) {
       if (!isTgTokenValid(token)) {
         throw new Error(
-          'Некорректный формат Telegram Bot Token (ожидается <digits>:<35-char secret>). Проверьте config.json или PKH_TELEGRAM_TOKEN.',
+          'Некорректный формат Telegram Bot Token (ожидается <digits>:<35-char secret>). Проверьте .credentials.yaml или PKH_TELEGRAM_TOKEN.',
         );
       }
       const clientOpts: Record<string, unknown> = {};
@@ -273,6 +266,14 @@ export class TelegramService extends Service {
         this.proxyAgent = undefined;
       }
       this.bot = new Bot(token, Object.keys(clientOpts).length ? { client: clientOpts } : undefined);
+      // Outbound Telegram API rate-limit protection + automatic 429/5xx retries
+      this.bot.api.config.use(apiThrottler());
+      this.bot.api.config.use(
+        autoRetry({
+          maxRetryAttempts: 3,
+          maxDelaySeconds: 15,
+        }),
+      );
       this.wireHandlers(this.bot);
     } else {
       this.proxyAgent = undefined;
@@ -572,7 +573,7 @@ export class TelegramService extends Service {
       }
 
       if (!this.ctx.access.isSigned(userId)) {
-        await this.promptAuth(gctx, userId);
+        await this.accessController.promptAuth(gctx, userId);
         return;
       }
 
@@ -603,6 +604,13 @@ export class TelegramService extends Service {
       await gctx.reply(text, { parse_mode: 'HTML' });
     });
 
+    bot.command('wizard', async (gctx) => {
+      const userId = gctx.from?.id;
+      if (!userId || !this.ctx.access.isSigned(userId)) return;
+      this.fsm.clear(userId);
+      await this.setupWizard.open(gctx);
+    });
+
     bot.command('restart', async (gctx) => {
       const userId = gctx.from?.id;
       if (!userId || !this.ctx.access.isSigned(userId)) return;
@@ -612,54 +620,7 @@ export class TelegramService extends Service {
     });
 
     bot.callbackQuery(/^access:/, async (gctx) => {
-      const userId = gctx.from?.id;
-      if (!userId) return;
-      const [, action, targetStr] = gctx.callbackQuery.data.split(':');
-
-      if (action === 'request') {
-        if (!this.ctx.access.canRequestAccess(userId)) {
-          await gctx.answerCallbackQuery({ text: 'Заявка уже отправлена (повтор раз в 24ч)', show_alert: true });
-          return;
-        }
-        this.ctx.access.rememberRequest(userId, gctx.from?.username, gctx.from?.first_name);
-        // The request is stored already: a failed ack must not skip the owner notification below.
-        await gctx.answerCallbackQuery({ text: 'Заявка отправлена владельцу' }).catch(() => {});
-        const owners = this.ctx.access.getSignedUsers();
-        const kb = new InlineKeyboard()
-          .text('✅ Одобрить', `access:approve:${userId}`)
-          .text('❌ Отклонить', `access:deny:${userId}`);
-        for (const ownerId of owners) {
-          await bot.api
-            .sendMessage(
-              ownerId,
-              `🔐 Запрос доступа от <b>${escapeHtml(gctx.from?.first_name || '')}</b> (@${escapeHtml(gctx.from?.username || '—')}, ID: <code>${userId}</code>)`,
-              { parse_mode: 'HTML', reply_markup: kb },
-            )
-            .catch(() => {});
-        }
-        return;
-      }
-
-      if (!this.ctx.access.isSigned(userId)) {
-        await gctx.answerCallbackQuery({ text: 'Нет прав', show_alert: true });
-        return;
-      }
-
-      const targetId = Number(targetStr);
-      if (action === 'approve' && Number.isFinite(targetId)) {
-        this.ctx.access.addSignedUser(targetId);
-        await gctx.editMessageText(`✅ Пользователю <code>${targetId}</code> выдан доступ`, {
-          parse_mode: 'HTML',
-        });
-        await bot.api.sendMessage(targetId, '✅ Вам выдан доступ! Нажмите /start').catch(() => {});
-      } else if (action === 'deny' && Number.isFinite(targetId)) {
-        this.ctx.access.forgetRequest(targetId);
-        await gctx.editMessageText(`❌ Заявка от <code>${targetId}</code> отклонена`, {
-          parse_mode: 'HTML',
-        });
-      }
-      // Access was already granted/revoked above: a failed ack must not surface as an error.
-      await gctx.answerCallbackQuery().catch(() => {});
+      await this.accessController.handleAccessCallback(bot, gctx);
     });
 
     bot.on('callback_query:data', async (gctx) => {
@@ -746,7 +707,7 @@ export class TelegramService extends Service {
         }
         try {
           const buf = await this.downloadTelegramFile(doc.file_id);
-          await this.handleFsmInput(gctx, userId, pending, buf.toString('utf8'));
+          await this.fsmHandler.handleInput(gctx, userId, pending, buf.toString('utf8'));
         } catch (err) {
           await gctx.reply(`❌ Не удалось прочитать файл: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -768,60 +729,13 @@ export class TelegramService extends Service {
       }
 
       if (pending.kind === 'auth_password') {
-        // The legacy password is one shared secret and AccessService does not lock users out,
-        // so the brute-force budget is enforced here, before the password is even compared.
-        if (this.passwordLimiter.isBlocked(userId)) {
-          const minutes = Math.max(1, Math.ceil(this.passwordLimiter.retryAfterSec(userId) / 60));
-          this.log.warn(
-            `Лимит попыток ввода пароля исчерпан: user ${userId} (${PASSWORD_MAX_ATTEMPTS} за ${PASSWORD_WINDOW_MS / 60_000} мин)`,
-          );
-          await gctx.reply(`⛔ Слишком много неверных попыток ввода пароля. Повторите через ~${minutes} мин.`);
-          return;
-        }
-
-        if (this.ctx.access.verifyPasswordLogin(userId, text)) {
-          this.passwordLimiter.reset(userId);
-          this.fsm.clear(userId);
-          await gctx.reply('✅ Пароль принят! Вы авторизованы.');
-          await this.showView(
-            gctx,
-            renderMainMenu(Boolean(this.playerok?.isDryRun), this.playerok?.setupProblem ?? null),
-            false,
-          );
-        } else {
-          const failures = this.passwordLimiter.recordFailure(userId);
-          const left = this.passwordLimiter.remainingAttempts(userId);
-          this.log.warn(`Неверный пароль администратора: user ${userId}, попытка ${failures}/${PASSWORD_MAX_ATTEMPTS}`);
-          await gctx.reply(
-            left > 0
-              ? `❌ Неверный пароль. Осталось попыток: ${left}. Или /cancel`
-              : `⛔ Слишком много неверных попыток. Повторите через ~${PASSWORD_WINDOW_MS / 60_000} мин.`,
-          );
-        }
+        await this.accessController.handlePasswordAttempt(gctx, userId, text);
         return;
       }
 
       if (!this.ctx.access.isSigned(userId)) return;
-      await this.handleFsmInput(gctx, userId, pending, text);
+      await this.fsmHandler.handleInput(gctx, userId, pending, text);
     });
-  }
-
-  private async promptAuth(gctx: GrammyContext, userId: number): Promise<void> {
-    if (this.ctx.access.isLegacyPasswordLogin()) {
-      this.fsm.set(userId, { kind: 'auth_password' });
-      await gctx.reply('🔑 Введите пароль администратора:');
-      return;
-    }
-
-    if (this.ctx.access.getSignedUsers().length === 0) {
-      await gctx.reply(
-        '🔐 Владелец ещё не привязан. Перейдите по одноразовой ссылке из консоли запуска бота.',
-      );
-      return;
-    }
-
-    const kb = new InlineKeyboard().text('📩 Запросить доступ', 'access:request');
-    await gctx.reply('🔒 У вас нет доступа к панели управления этим ботом.', { reply_markup: kb });
   }
 
   /**
@@ -870,213 +784,12 @@ export class TelegramService extends Service {
     }
   }
 
-  // -------------------------------------------------------------------------
-  // System panel: audit trail, plugin integrity, runtime health
-  // -------------------------------------------------------------------------
-
-  /**
-   * Structural read of the optional audit service. The trail is provided by a plugin this
-   * package must not depend on, so the screen reads it by name and accepts any object that
-   * can list records; a missing, disabled or broken service is a normal deployment.
-   */
-  private auditService(): AuditLogLike | null {
-    try {
-      const audit = this.ctx.get('audit', false) as AuditLogLike | undefined;
-      return audit && typeof audit === 'object' ? audit : null;
-    } catch (err) {
-      this.log.warn(`Сервис аудита недоступен: ${describeError(err)}`);
-      return null;
-    }
-  }
-
-  /** Calls one optional audit member; undefined when the service does not implement it. */
-  private async callAudit(
-    audit: AuditLogLike,
-    method: 'list' | 'query' | 'stats' | 'clear',
-    options?: unknown,
-  ): Promise<unknown> {
-    const fn = audit[method];
-    if (typeof fn !== 'function') return undefined;
-    return await Promise.resolve(options === undefined ? fn.call(audit) : fn.call(audit, options));
-  }
-
-  /** One page of the audit trail, explaining a missing service instead of failing. */
-  private async auditView(page: number): Promise<RenderedView> {
-    const audit = this.auditService();
-    if (!audit) return renderSystemNotice('Журнал аудита', AUDIT_MISSING_TEXT);
-
-    const lister =
-      typeof audit.list === 'function' ? 'list' : typeof audit.query === 'function' ? 'query' : null;
-    if (!lister) {
-      return renderSystemNotice(
-        'Журнал аудита',
-        'Сервис аудита не предоставляет список записей: нет ни list(), ни query().',
-      );
-    }
-
-    let payload: unknown;
-    try {
-      payload = await this.callAudit(audit, lister, { limit: auditPageLimit(page) });
-    } catch (err) {
-      // A service that takes no options object is still readable: retry without one.
-      this.log.warn(
-        `Журнал аудита: list() не принял опции (${describeError(err)}), повторяю без них`,
-      );
-      payload = await this.callAudit(audit, lister);
-    }
-
-    let total: number | null = null;
-    try {
-      total = auditTotalOf(await this.callAudit(audit, 'stats'));
-    } catch (err) {
-      // Counters are decoration: a broken stats() must never hide the entries.
-      this.log.warn(`Статистика аудита недоступна: ${describeError(err)}`);
-    }
-
-    const pageData = buildAuditPage(payload, page);
-    return renderAuditLog(pageData.entries, pageData.page, pageData.hasMore, total ?? pageData.total);
-  }
-
-  /** Confirmation step of the clear action: it never clears on its own. */
-  private async auditClearConfirm(): Promise<RenderedView> {
-    const audit = this.auditService();
-    if (!audit) return renderSystemNotice('Журнал аудита', AUDIT_MISSING_TEXT);
-    let total: number | null = null;
-    try {
-      total = auditTotalOf(await this.callAudit(audit, 'stats'));
-    } catch (err) {
-      this.log.warn(`Статистика аудита недоступна: ${describeError(err)}`);
-    }
-    return renderAuditClearConfirm(total);
-  }
-
-  /** Second press of the clear action: wipes the trail, answers, re-renders the screen. */
-  private async clearAuditLog(gctx: GrammyContext): Promise<void> {
-    const audit = this.auditService();
-    if (!audit || typeof audit.clear !== 'function') {
-      // The alert text is capped at 200 characters by the Bot API, so it stays short;
-      // the explanation lives on the re-rendered screen below.
-      const reason = audit ? 'Сервис аудита не поддерживает очистку' : 'Сервис аудита не подключён';
-      await gctx.answerCallbackQuery({ text: reason, show_alert: true }).catch(() => {});
-      return this.renderSystemScreen(gctx, 'Журнал аудита', () => this.auditView(0));
-    }
-
-    try {
-      await this.callAudit(audit, 'clear');
-      this.log.info('Журнал аудита очищен из Telegram-панели');
-      // The trail is already gone: a rejected ack must not abort the re-render below.
-      await gctx.answerCallbackQuery({ text: 'Журнал аудита очищен' }).catch(() => {});
-    } catch (err) {
-      const message = describeError(err);
-      this.log.warn(`Очистка журнала аудита не удалась: ${message}`);
-      await gctx
-        .answerCallbackQuery({
-          text: `Не удалось очистить журнал: ${message.slice(0, 100)}`,
-          show_alert: true,
-        })
-        .catch(() => {});
-    }
-    return this.renderSystemScreen(gctx, 'Журнал аудита', () => this.auditView(0));
-  }
-
-  /** Plugin integrity screen; an older manager without the check gets an explanation. */
-  private integrityView(): RenderedView {
-    const results = readPluginIntegrity(this.ctx.plugins);
-    if (results === null) {
-      return renderSystemNotice(
-        'Целостность плагинов',
-        'Менеджер плагинов не поддерживает проверку целостности: метод verifyPluginIntegrity() отсутствует. Обновите @pkh/core или проверьте плагины командой pkh doctor.',
-      );
-    }
-    return renderPluginIntegrity(results);
-  }
-
-  /** Process counters plus whatever the optional retry queue reports. */
-  private async runtimeHealth(): Promise<RuntimeHealthSnapshot> {
-    const memory = process.memoryUsage();
-    const plugins = this.ctx.plugins.list();
-
-    let queue: RuntimeHealthSnapshot['retryQueue'] = null;
-    try {
-      const service = this.ctx.get('retryQueue', false) as RetryQueueLike | undefined;
-      const stats =
-        service && typeof service.getStats === 'function'
-          ? await Promise.resolve(service.getStats(true))
-          : undefined;
-      queue = retryQueueHealth(stats);
-    } catch (err) {
-      this.log.warn(`Очередь повторов недоступна: ${describeError(err)}`);
-    }
-
-    return {
-      uptimeSec: process.uptime(),
-      rssBytes: memory.rss,
-      heapUsedBytes: memory.heapUsed,
-      heapTotalBytes: memory.heapTotal,
-      nodeVersion: process.version,
-      platform: `${process.platform}/${process.arch}`,
-      pid: process.pid,
-      pluginsEnabled: plugins.filter((plugin) => plugin.enabled).length,
-      pluginsTotal: plugins.length,
-      retryQueue: queue,
-    };
-  }
-
-  /** Renders one System screen; a broken backend degrades to an explanation, never an alert. */
-  private async renderSystemScreen(
-    gctx: GrammyContext,
-    label: string,
-    build: () => RenderedView | Promise<RenderedView>,
-  ): Promise<void> {
-    try {
-      await this.showView(gctx, await build());
-    } catch (err) {
-      const message = describeError(err);
-      this.log.warn(`Экран «${label}» недоступен: ${message}`);
-      await this.showView(gctx, renderSystemNotice(label, `Экран временно недоступен: ${message}`)).catch(
-        () => {},
-      );
-    }
-  }
-
-  /**
-   * Router of the 'sys' section. Each screen acks and renders by itself: they are read-only,
-   * so a failing subsystem explains itself instead of surfacing as a generic alert.
-   */
-  private async handleSystemCallback(
+  private handleSystemCallback(
     gctx: GrammyContext,
     action: string | undefined,
     arg: string | undefined,
   ): Promise<void> {
-    switch (action) {
-      case 'menu':
-        await gctx.answerCallbackQuery().catch(() => {});
-        return this.renderSystemScreen(gctx, 'Система', () => renderSystemMenu());
-      case 'audit': {
-        const page = Number(arg);
-        await gctx.answerCallbackQuery().catch(() => {});
-        return this.renderSystemScreen(gctx, 'Журнал аудита', () =>
-          this.auditView(Number.isFinite(page) && page > 0 ? Math.trunc(page) : 0),
-        );
-      }
-      case 'audit_clear':
-        await gctx.answerCallbackQuery().catch(() => {});
-        return this.renderSystemScreen(gctx, 'Очистка журнала', () => this.auditClearConfirm());
-      case 'audit_clear_yes':
-        return this.clearAuditLog(gctx);
-      case 'integrity':
-        await gctx.answerCallbackQuery().catch(() => {});
-        return this.renderSystemScreen(gctx, 'Целостность плагинов', () => this.integrityView());
-      case 'health':
-        await gctx.answerCallbackQuery().catch(() => {});
-        return this.renderSystemScreen(gctx, 'Состояние среды', async () =>
-          renderRuntimeHealth(await this.runtimeHealth()),
-        );
-      default:
-        this.log.warn(`Неизвестный экран «Система»: ${action ?? '—'}`);
-        await gctx.answerCallbackQuery({ text: STALE_CALLBACK_TEXT, show_alert: true }).catch(() => {});
-        return;
-    }
+    return this.systemPanel.handleCallback(gctx, action, arg);
   }
 
   /**
@@ -1122,7 +835,7 @@ export class TelegramService extends Service {
       return;
     }
     const parts = data.split(':');
-    const [section, arg1, arg2, arg3, arg4] = parts;
+    const [section, arg1, arg2, arg3] = parts;
     const storage = this.ctx.storage;
 
     if (section === 'menu') {
@@ -1369,311 +1082,14 @@ export class TelegramService extends Service {
       return this.showView(gctx, renderStats(storage.getCachedOrders(), period, topItems));
     }
 
-    if (section === 'bind') {
-      await gctx.answerCallbackQuery();
-      const store = arg1 as BindingStoreKey;
-      const bucket = arg2 as BindingBucket;
-      const page = Number(arg3) || 0;
-      const dataObj = storage.get<IncludeExcludeSettings>(store);
-      return this.showView(gctx, renderBindingsList(store, bucket, dataObj[bucket], page));
+    if (section === 'wiz') {
+      const handled = await this.setupWizard.handle(gctx, userId, arg1, arg2);
+      if (handled) return;
     }
 
-    if (section === 'bind_del') {
-      const store = arg1 as BindingStoreKey;
-      const bucket = arg2 as BindingBucket;
-      const idx = Number(arg3);
-      const page = Number(arg4) || 0;
-      const updated = storage.update<IncludeExcludeSettings>(store, (obj) => {
-        if (idx >= 0 && idx < obj[bucket].length) obj[bucket].splice(idx, 1);
-      });
-      await gctx.answerCallbackQuery({ text: 'Привязка удалена' }).catch(() => {});
-      return this.showView(gctx, renderBindingsList(store, bucket, updated[bucket], page));
-    }
-
-    if (section === 'deliv') {
-      if (arg1 === 'list') {
-        await gctx.answerCallbackQuery();
-        return this.showView(gctx, renderDeliveriesList(storage.getAutoDeliveries(), Number(arg2) || 0));
-      }
-      const idx = Number(arg2);
-      if (arg1 === 'view') {
-        await gctx.answerCallbackQuery();
-        const rule = storage.getAutoDeliveries()[idx];
-        if (rule) return this.showView(gctx, renderDeliveryDetail(idx, rule));
-      }
-      if (arg1 === 'toggle_piece') {
-        const updated = storage.update<AutoDeliveryRule[]>('auto_deliveries', (list) => {
-          if (list[idx]) {
-            list[idx].piece = !list[idx].piece;
-            if (list[idx].piece && !list[idx].goods) list[idx].goods = [];
-          }
-        });
-        await gctx.answerCallbackQuery().catch(() => {});
-        if (updated[idx]) return this.showView(gctx, renderDeliveryDetail(idx, updated[idx]));
-      }
-      if (arg1 === 'clear_goods') {
-        const updated = storage.update<AutoDeliveryRule[]>('auto_deliveries', (list) => {
-          if (list[idx]) {
-            // Both pools: keys already promised to a buyer live in "reserved" and would
-            // otherwise reappear in the sellable pool once the reservation sweep expires.
-            list[idx].goods = [];
-            list[idx].reserved = [];
-          }
-        });
-        await gctx
-          .answerCallbackQuery({ text: 'Поштучные товары и резервы очищены' })
-          .catch(() => {});
-        if (updated[idx]) return this.showView(gctx, renderDeliveryDetail(idx, updated[idx]));
-      }
-      if (arg1 === 'del') {
-        const updated = storage.update<AutoDeliveryRule[]>('auto_deliveries', (list) => {
-          if (idx >= 0 && idx < list.length) list.splice(idx, 1);
-        });
-        await gctx.answerCallbackQuery({ text: 'Правило удалено' }).catch(() => {});
-        return this.showView(gctx, renderDeliveriesList(updated, 0));
-      }
-      return;
-    }
-
-    if (section === 'dr') {
-      if (arg1 === 'list') {
-        await gctx.answerCallbackQuery();
-        return this.showView(gctx, renderDataReplacementList(storage.getDataReplacement(), Number(arg2) || 0));
-      }
-      const idx = Number(arg2);
-      if (arg1 === 'view') {
-        await gctx.answerCallbackQuery();
-        const rule = storage.getDataReplacement()[idx];
-        if (rule) return this.showView(gctx, renderDataReplacementDetail(idx, rule));
-      }
-      if (arg1 === 'toggle') {
-        const updated = storage.update<DataReplacementRule[]>('data_replacement', (list) => {
-          if (list[idx]) list[idx].enabled = !list[idx].enabled;
-        });
-        await gctx.answerCallbackQuery().catch(() => {});
-        if (updated[idx]) return this.showView(gctx, renderDataReplacementDetail(idx, updated[idx]));
-      }
-      if (arg1 === 'clear') {
-        const updated = storage.update<DataReplacementRule[]>('data_replacement', (list) => {
-          if (list[idx]) list[idx].data = [];
-        });
-        await gctx.answerCallbackQuery({ text: 'Строки очищены' }).catch(() => {});
-        if (updated[idx]) return this.showView(gctx, renderDataReplacementDetail(idx, updated[idx]));
-      }
-      if (arg1 === 'del') {
-        const updated = storage.update<DataReplacementRule[]>('data_replacement', (list) => {
-          if (idx >= 0 && idx < list.length) list.splice(idx, 1);
-        });
-        await gctx.answerCallbackQuery({ text: 'Правило удалено' }).catch(() => {});
-        return this.showView(gctx, renderDataReplacementList(updated, 0));
-      }
-      return;
-    }
-
-    if (section === 'withdraw') {
-      if (arg1 === 'cards') {
-        await gctx.answerCallbackQuery();
-        const cards = this.playerok?.account ? await this.playerok.getVerifiedCards() : [];
-        return this.showView(gctx, renderWithdrawalCards(cards));
-      }
-      if (arg1 === 'set_card') {
-        const cardId = await this.resolveCallbackValue(gctx, 'withdraw:set_card', arg2);
-        if (!cardId) return;
-        const cfg = storage.updateConfig((c) => {
-          c.playerok.auto_withdrawal.credentials_type = 'card';
-          c.playerok.auto_withdrawal.card_id = cardId;
-        });
-        await gctx.answerCallbackQuery({ text: 'Карта выбрана для авто-вывода' }).catch(() => {});
-        return this.showView(gctx, renderWithdrawalSettings(cfg));
-      }
-      if (arg1 === 'sbp') {
-        await gctx.answerCallbackQuery();
-        const banks = this.playerok?.account ? await this.playerok.getSbpBankMembers() : [];
-        return this.showView(gctx, renderWithdrawalSbpBanks(banks));
-      }
-      if (arg1 === 'set_sbp') {
-        const bankId = await this.resolveCallbackValue(gctx, 'withdraw:set_sbp', arg2);
-        if (!bankId) return;
-        this.fsm.set(userId, { kind: 'edit_withdrawal_sbp_phone', bankId });
-        // The FSM state is set: a failed ack must not swallow the prompt that explains it.
-        await gctx.answerCallbackQuery().catch(() => {});
-        await gctx.reply('📱 Введите номер телефона для СБП (например +79991234567) или /cancel:');
-        return;
-      }
-    }
-
-    if (section === 'toggle') {
-      await gctx.answerCallbackQuery();
-      if (arg1 === 'notif') {
-        const cfg = storage.updateConfig((c) => {
-          if (arg2 === 'enabled') {
-            c.playerok.notifications.enabled = !c.playerok.notifications.enabled;
-          } else if (arg2 in c.playerok.notifications.events) {
-            const k = arg2 as keyof typeof c.playerok.notifications.events;
-            c.playerok.notifications.events[k] = !c.playerok.notifications.events[k];
-          }
-        });
-        return this.showView(gctx, renderNotificationsSettings(cfg));
-      }
-      if (arg1 === 'restore') {
-        const cfg = storage.updateConfig((c) => {
-          const r = c.playerok.auto_restore_items;
-          if (arg2 === 'publish_status') {
-            r.publish_status = r.publish_status === 'last' ? 'free' : r.publish_status === 'free' ? 'premium' : 'last';
-          } else if (arg2 in r && typeof r[arg2 as keyof typeof r] === 'boolean') {
-            (r as Record<string, unknown>)[arg2] = !(r as Record<string, unknown>)[arg2];
-          }
-        });
-        return this.showView(gctx, renderRestoreSettings(cfg));
-      }
-      if (arg1 === 'complete') {
-        const cfg = storage.updateConfig((c) => {
-          if (arg2 === 'enabled') c.playerok.auto_complete_deals.enabled = !c.playerok.auto_complete_deals.enabled;
-          if (arg2 === 'all') c.playerok.auto_complete_deals.all = !c.playerok.auto_complete_deals.all;
-        });
-        return this.showView(gctx, renderCompleteSettings(cfg));
-      }
-      if (arg1 === 'bump') {
-        const cfg = storage.updateConfig((c) => {
-          const b = c.playerok.auto_bump_items;
-          if (arg2 === 'enabled') b.enabled = !b.enabled;
-          if (arg2 === 'all') b.all = !b.all;
-          if (arg2 === 'mode') b.mode = b.mode === 'interval' ? 'position' : 'interval';
-          if (arg2 === 'night') b.night.enabled = !b.night.enabled;
-        });
-        return this.showView(
-          gctx,
-          renderBumpSettings(cfg, Array.from(this.autoBump?.itemPositions.values() ?? [])),
-        );
-      }
-      if (arg1 === 'withdrawal') {
-        const cfg = storage.updateConfig((c) => {
-          if (arg2 === 'enabled') c.playerok.auto_withdrawal.enabled = !c.playerok.auto_withdrawal.enabled;
-        });
-        return this.showView(gctx, renderWithdrawalSettings(cfg));
-      }
-      if (arg1 === 'other') {
-        const cfg = storage.updateConfig((c) => {
-          if (arg2 === 'watermark') c.playerok.watermark.enabled = !c.playerok.watermark.enabled;
-          if (arg2 === 'read_chat') c.playerok.read_chat = !c.playerok.read_chat;
-          if (arg2 === 'bl_refund') c.playerok.blacklist.auto_refund = !c.playerok.blacklist.auto_refund;
-        });
-        return this.showView(gctx, renderOtherSettings(cfg));
-      }
-      if (arg1 === 'updates') {
-        const cfg = storage.updateConfig((c) => {
-          if (arg2 === 'notify') c.updates.notify = !c.updates.notify;
-          if (arg2 === 'auto_update') c.updates.auto_update = !c.updates.auto_update;
-        });
-        return this.showView(
-          gctx,
-          renderUpdatesMenu(cfg, this.updater?.latestRelease ?? null, Boolean(this.updater?.hasNewerRelease())),
-        );
-      }
-    }
-
-    if (section === 'msg') {
-      await gctx.answerCallbackQuery();
-      const messages = storage.getMessages();
-      if (arg1 === 'view' && messages[arg2]) {
-        return this.showView(gctx, renderMessageDetail(arg2, messages[arg2]));
-      }
-      if (arg1 === 'toggle' && messages[arg2]) {
-        const updated = storage.update<MessagesSettings>('messages', (m) => {
-          if (m[arg2]) m[arg2].enabled = !m[arg2].enabled;
-        });
-        return this.showView(gctx, renderMessageDetail(arg2, updated[arg2]));
-      }
-    }
-
-    if (section === 'cmd' && arg1 === 'del') {
-      const stored = await this.resolveCallbackValue(gctx, 'cmd:del', arg2);
-      if (!stored) return;
-      const existing = storage.getCustomCommands();
-      // A stored token decodes to the raw name; a literal may still be the legacy encoded form.
-      const key = Object.hasOwn(existing, stored) ? stored : decodeLegacyCommandKey(stored);
-      const updated = storage.update<CustomCommandsSettings>('custom_commands', (c) => {
-        delete c[key];
-      });
-      await gctx.answerCallbackQuery({ text: `Команда ${key} удалена` }).catch(() => {});
-      return this.showView(gctx, renderCommandsList(updated));
-    }
-
-    if (section === 'fr' && arg1 === 'del') {
-      const idx = Number(arg2);
-      const updated = storage.update<FastReply[]>('fast_replies', (list) => {
-        if (idx >= 0 && idx < list.length) list.splice(idx, 1);
-      });
-      await gctx.answerCallbackQuery({ text: 'Быстрый ответ удалён' }).catch(() => {});
-      return this.showView(gctx, renderFastRepliesList(updated));
-    }
-
-    if (section === 'bl') {
-      if (arg1 === 'list') {
-        await gctx.answerCallbackQuery();
-        return this.showView(gctx, renderBlacklist(this.ctx.blacklist.list(), Number(arg2) || 0));
-      }
-      if (arg1 === 'del') {
-        const stored = await this.resolveCallbackPair(gctx, 'bl:del', arg2, arg3);
-        if (!stored) return;
-        const sep = stored.lastIndexOf(':');
-        const username = sep === -1 ? stored : stored.slice(0, sep);
-        const page = sep === -1 ? 0 : Number(stored.slice(sep + 1)) || 0;
-        if (!username) {
-          await gctx.answerCallbackQuery({ text: STALE_CALLBACK_TEXT, show_alert: true }).catch(() => {});
-          return;
-        }
-        this.ctx.blacklist.remove(username);
-        await gctx.answerCallbackQuery({ text: `${username} убран из ЧС` }).catch(() => {});
-        return this.showView(gctx, renderBlacklist(this.ctx.blacklist.list(), page));
-      }
-    }
-
-    if (section === 'mod') {
-      if (arg1 === 'toggle') {
-        const id = await this.resolveCallbackValue(gctx, 'mod:toggle', arg2);
-        if (!id) return;
-        const rec = this.ctx.plugins.get(id);
-        if (rec) {
-          if (rec.enabled) await this.ctx.plugins.disable(id);
-          else await this.ctx.plugins.enable(id);
-        }
-        await gctx.answerCallbackQuery().catch(() => {});
-        return this.showView(gctx, renderModulesList(this.ctx.plugins.list()));
-      }
-      if (arg1 === 'del') {
-        const id = await this.resolveCallbackValue(gctx, 'mod:del', arg2);
-        if (!id) return;
-        await this.ctx.plugins.removePlugin(id);
-        await gctx.answerCallbackQuery({ text: `Плагин ${id} удалён` }).catch(() => {});
-        return this.showView(gctx, renderModulesList(this.ctx.plugins.list()));
-      }
-    }
-
-    if (section === 'logs' && arg1 === 'clear') {
-      this.logSink?.clearLogs();
-      await gctx.answerCallbackQuery({ text: 'Логи очищены' }).catch(() => {});
-      return this.showView(gctx, renderLogs([]));
-    }
-
-    if (section === 'auth' && arg1 === 'revoke') {
-      const targetId = Number(arg2);
-      if (targetId === userId) {
-        await gctx.answerCallbackQuery({ text: 'Нельзя удалить самого себя', show_alert: true });
-        return;
-      }
-      this.ctx.access.removeSignedUser(targetId);
-      await gctx.answerCallbackQuery({ text: `Доступ ${targetId} отозван` }).catch(() => {});
-      return this.showView(gctx, renderSignedUsers(this.ctx.access.getSignedUsers()));
-    }
-
-    if (section === 'cfg' && arg1 === 'export') {
-      await gctx.answerCallbackQuery();
-      // exportSnapshot() includes the "config" store verbatim: sending it unredacted
-      // would paste the Telegram token and the PlayerOK cookies into a chat history.
-      const snapshot = JSON.stringify(redactSnapshotSecrets(storage.exportSnapshot()), null, 2);
-      const file = new InputFile(Buffer.from(snapshot, 'utf8'), `pkh-config-${Date.now()}.json`);
-      await gctx.replyWithDocument(file, { caption: '🗂 Экспорт настроек и данных PlayerOK Harness (pkh)' });
+    if (
+      await this.settingsRouter.handle(gctx, userId, section, parts)
+    ) {
       return;
     }
 
@@ -1961,256 +1377,6 @@ export class TelegramService extends Service {
     this.log.warn(`Необработанный callback_data: ${data.slice(0, CALLBACK_DATA_MAX_BYTES)}`);
     await gctx.answerCallbackQuery({ text: STALE_CALLBACK_TEXT, show_alert: true }).catch(() => {});
   }
-
-  private async resolveBindingFromInput(raw: string): Promise<{ items?: BoundItem[]; keyphrases?: string[] }> {
-    const trimmed = raw.trim();
-    if (this.playerok?.account && (trimmed.includes('playerok.com') || /^[0-9a-f-]{36}$/i.test(trimmed))) {
-      try {
-        const ref = parseItemRef(trimmed);
-        const item = await this.playerok.getItem({ [ref.kind]: ref.value });
-        return { items: [{ id: item.id, slug: item.slug, name: item.name }] };
-      } catch {
-        // Fallback to keyphrase if lookup fails
-      }
-    }
-    return { keyphrases: [trimmed] };
-  }
-
-  private async handleFsmInput(
-    gctx: GrammyContext,
-    userId: number,
-    pending: PendingInput,
-    text: string,
-  ): Promise<void> {
-    this.fsm.clear(userId);
-    const storage = this.ctx.storage;
-
-    switch (pending.kind) {
-      case 'reply_chat': {
-        const sent = await this.playerok.sendMessage(pending.chatId, text);
-        await gctx.reply(sent ? '✅ Сообщение отправлено в чат.' : '❌ Не удалось отправить сообщение.');
-        return;
-      }
-      case 'edit_watermark': {
-        const cfg = storage.updateConfig((c) => {
-          c.playerok.watermark.value = text;
-        });
-        await this.showView(gctx, renderOtherSettings(cfg), false);
-        return;
-      }
-      case 'edit_message': {
-        const updated = storage.update<MessagesSettings>('messages', (m) => {
-          if (m[pending.messageKey]) {
-            m[pending.messageKey].text = text.split('\n');
-          }
-        });
-        const tpl = updated[pending.messageKey];
-        if (tpl) await this.showView(gctx, renderMessageDetail(pending.messageKey, tpl), false);
-        return;
-      }
-      case 'add_command': {
-        const [cmd, ...rest] = text.split('\n');
-        if (!cmd || rest.length === 0) {
-          await gctx.reply('❌ Укажите команду на первой строке и текст ответа на следующих.');
-          return;
-        }
-        const updated = storage.update<CustomCommandsSettings>('custom_commands', (c) => {
-          c[cmd.trim()] = rest;
-        });
-        await this.showView(gctx, renderCommandsList(updated), false);
-        return;
-      }
-      case 'add_fast_reply': {
-        const [name, ...rest] = text.split('\n');
-        if (!name || rest.length === 0) {
-          await gctx.reply('❌ Укажите название на первой строке и текст ответа на следующих.');
-          return;
-        }
-        const updated = storage.update<FastReply[]>('fast_replies', (list) => {
-          list.push({ name: name.trim(), text: rest });
-        });
-        await this.showView(gctx, renderFastRepliesList(updated), false);
-        return;
-      }
-      case 'add_blacklist': {
-        const [username, ...reasonParts] = text.split(/\s+/);
-        const ok = this.ctx.blacklist.add(username, reasonParts.join(' '), `tg:${userId}`);
-        await gctx.reply(ok ? `✅ ${username} добавлен в ЧС` : `⚠️ ${username} уже в ЧС или некорректен`);
-        await this.showView(gctx, renderBlacklist(this.ctx.blacklist.list(), 0), false);
-        return;
-      }
-      case 'add_delivery': {
-        const sep = text.indexOf('|');
-        if (sep <= 0) {
-          await gctx.reply('❌ Формат: ссылка или ключевая фраза | текст выдачи');
-          return;
-        }
-        const left = text.slice(0, sep).trim();
-        const body = text.slice(sep + 1).trim();
-        const binding = await this.resolveBindingFromInput(left);
-        const updated = storage.update<AutoDeliveryRule[]>('auto_deliveries', (list) => {
-          list.push({ ...binding, piece: false, message: body.split('\n') });
-        });
-        await this.showView(gctx, renderDeliveriesList(updated, 0), false);
-        return;
-      }
-      case 'delivery_add_goods': {
-        const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-        const updated = storage.update<AutoDeliveryRule[]>('auto_deliveries', (list) => {
-          const target = list[pending.ruleIndex];
-          if (target) {
-            target.piece = true;
-            target.goods = [...(target.goods ?? []), ...lines];
-          }
-        });
-        if (updated[pending.ruleIndex]) {
-          await this.showView(gctx, renderDeliveryDetail(pending.ruleIndex, updated[pending.ruleIndex]), false);
-        }
-        return;
-      }
-      case 'delivery_edit_message': {
-        const updated = storage.update<AutoDeliveryRule[]>('auto_deliveries', (list) => {
-          if (list[pending.ruleIndex]) list[pending.ruleIndex].message = text.split('\n');
-        });
-        if (updated[pending.ruleIndex]) {
-          await this.showView(gctx, renderDeliveryDetail(pending.ruleIndex, updated[pending.ruleIndex]), false);
-        }
-        return;
-      }
-      case 'add_data_replacement': {
-        const binding = await this.resolveBindingFromInput(text);
-        const updated = storage.update<DataReplacementRule[]>('data_replacement', (list) => {
-          list.push({ ...binding, enabled: true, separator: ':', data: [] });
-        });
-        await this.showView(gctx, renderDataReplacementDetail(updated.length - 1, updated[updated.length - 1]), false);
-        return;
-      }
-      case 'dr_add_lines': {
-        const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-        const updated = storage.update<DataReplacementRule[]>('data_replacement', (list) => {
-          if (list[pending.ruleIndex]) {
-            list[pending.ruleIndex].data.push(...lines);
-          }
-        });
-        if (updated[pending.ruleIndex]) {
-          await this.showView(gctx, renderDataReplacementDetail(pending.ruleIndex, updated[pending.ruleIndex]), false);
-        }
-        return;
-      }
-      case 'dr_edit_sep': {
-        const updated = storage.update<DataReplacementRule[]>('data_replacement', (list) => {
-          if (list[pending.ruleIndex]) list[pending.ruleIndex].separator = text || ':';
-        });
-        if (updated[pending.ruleIndex]) {
-          await this.showView(gctx, renderDataReplacementDetail(pending.ruleIndex, updated[pending.ruleIndex]), false);
-        }
-        return;
-      }
-      case 'add_binding': {
-        const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-        const resolved: Array<{ items?: BoundItem[]; keyphrases?: string[] }> = [];
-        for (const line of lines) {
-          resolved.push(await this.resolveBindingFromInput(line));
-        }
-        const updated = storage.update<IncludeExcludeSettings>(pending.store, (obj) => {
-          obj[pending.bucket].push(...resolved);
-        });
-        await this.showView(gctx, renderBindingsList(pending.store, pending.bucket, updated[pending.bucket], 0), false);
-        return;
-      }
-      case 'edit_bump_num': {
-        const num = Number.parseInt(text, 10);
-        if (!Number.isFinite(num) || num < 0) {
-          await gctx.reply('❌ Введите неотрицательное целое число.');
-          return;
-        }
-        const cfg = storage.updateConfig((c) => {
-          const b = c.playerok.auto_bump_items;
-          if (pending.field === 'interval') b.interval = num;
-          else if (pending.field === 'position') b.position = num;
-          else if (pending.field === 'cooldown') b.cooldown = num;
-          else if (pending.field === 'check_interval') b.check_interval = Math.max(10, num);
-          else if (pending.field === 'night_interval') b.night.interval = num;
-          else if (pending.field === 'night_position') b.night.position = num;
-        });
-        await this.showView(
-          gctx,
-          renderBumpSettings(cfg, Array.from(this.autoBump?.itemPositions.values() ?? [])),
-          false,
-        );
-        return;
-      }
-      case 'edit_bump_time': {
-        const parsed = parseDayTime(text);
-        if (!parsed) {
-          await gctx.reply('❌ Некорректный формат времени. Пример: 23:00');
-          return;
-        }
-        const cfg = storage.updateConfig((c) => {
-          c.playerok.auto_bump_items.night[pending.field] = parsed;
-        });
-        await this.showView(
-          gctx,
-          renderBumpSettings(cfg, Array.from(this.autoBump?.itemPositions.values() ?? [])),
-          false,
-        );
-        return;
-      }
-      case 'edit_withdrawal_interval': {
-        const num = Number.parseInt(text, 10);
-        if (!Number.isFinite(num) || num < 60) {
-          await gctx.reply('❌ Укажите интервал >= 60 секунд.');
-          return;
-        }
-        const cfg = storage.updateConfig((c) => {
-          c.playerok.auto_withdrawal.interval = num;
-        });
-        await this.showView(gctx, renderWithdrawalSettings(cfg), false);
-        return;
-      }
-      case 'edit_withdrawal_sbp_phone': {
-        const cfg = storage.updateConfig((c) => {
-          c.playerok.auto_withdrawal.credentials_type = 'sbp';
-          c.playerok.auto_withdrawal.sbp_bank_id = pending.bankId;
-          c.playerok.auto_withdrawal.sbp_phone_number = text;
-        });
-        await this.showView(gctx, renderWithdrawalSettings(cfg), false);
-        return;
-      }
-      case 'edit_withdrawal_usdt': {
-        const cfg = storage.updateConfig((c) => {
-          c.playerok.auto_withdrawal.credentials_type = 'usdt';
-          c.playerok.auto_withdrawal.usdt_address = text;
-        });
-        await this.showView(gctx, renderWithdrawalSettings(cfg), false);
-        return;
-      }
-      case 'edit_conn': {
-        const val = text === '-' ? '' : text;
-        const cfg = storage.updateConfig((c) => {
-          if (pending.field === 'pl_cookies') c.playerok.api.cookies = val;
-          else if (pending.field === 'pl_ua') c.playerok.api.user_agent = val;
-          else if (pending.field === 'pl_proxy') c.playerok.api.proxy = val;
-          else if (pending.field === 'pl_timeout') {
-            const t = Number.parseInt(val, 10);
-            if (Number.isFinite(t) && t >= 5) c.playerok.api.requests_timeout = t;
-          } else if (pending.field === 'tg_proxy') c.telegram.api.proxy = val;
-          else if (pending.field === 'tg_api_url') c.telegram.api.custom_api_url = val ? normalizeCustomApiUrl(val) : '';
-          else if (pending.field === 'notif_chat_id') c.playerok.notifications.chat_id = val;
-          else if (pending.field === 'tg_password') c.telegram.bot.password = val;
-        });
-        if (pending.field.startsWith('pl_')) {
-          await this.playerok?.reconfigureTransport();
-        }
-        if (pending.field === 'notif_chat_id') {
-          await this.showView(gctx, renderNotificationsSettings(cfg), false);
-        } else {
-          await this.showView(gctx, renderConnectionSettings(cfg, Boolean(this.playerok?.isDryRun)), false);
-        }
-        return;
-      }
-    }
-  }
 }
 
 declare module 'cordis' {
@@ -2229,10 +1395,12 @@ export function redactSnapshotSecrets(snapshot: Record<string, unknown>): Record
     | {
         telegram?: { api?: { token?: string }; bot?: { password?: string } };
         playerok?: { api?: { cookies?: string } };
+        web?: { token?: string };
       }
     | undefined;
   if (config?.telegram?.api) config.telegram.api.token = '';
   if (config?.telegram?.bot) config.telegram.bot.password = '';
   if (config?.playerok?.api) config.playerok.api.cookies = '';
+  if (config?.web) config.web.token = '';
   return copy;
 }

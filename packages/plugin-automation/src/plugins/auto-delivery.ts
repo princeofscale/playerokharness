@@ -136,11 +136,33 @@ export class AutoDeliveryService extends Service {
       return;
     }
 
+    const extensions = this.ctx.get('extensions', false);
+    if (extensions) {
+      const decision = await extensions.runBeforeDeliveryHooks(event);
+      if (decision.cancel) {
+        this.log.info(
+          `Авто-выдача по сделке ${event.deal.id} отменена плагином: ${decision.reason ?? 'без причины'}`,
+        );
+        auditOnce(this.ctx, {
+          action: 'delivery.skipped',
+          outcome: 'skipped',
+          title: `Авто-выдача по сделке ${event.deal.id} отменена deal-хуком`,
+          details: { dealId: event.deal.id, reason: decision.reason ?? 'hook_cancelled' },
+        });
+        return;
+      }
+    }
+
     this.inFlightDeals.add(event.deal.id);
+    let delivered: boolean;
     try {
-      await this.deliverDeal(event);
+      delivered = await this.deliverDeal(event);
     } finally {
       this.inFlightDeals.delete(event.deal.id);
+    }
+
+    if (extensions) {
+      await extensions.runAfterDeliveryHooks(event, delivered);
     }
   }
 
@@ -152,7 +174,9 @@ export class AutoDeliveryService extends Service {
     if (task.kind !== 'send_message') return;
     const prefix = 'delivery:';
     if (!task.dedupeKey?.startsWith(prefix)) return;
-    const dealId = task.dedupeKey.slice(prefix.length).split(':')[0];
+    const rest = task.dedupeKey.slice(prefix.length);
+    const lastColon = rest.lastIndexOf(':');
+    const dealId = lastColon > 0 ? rest.slice(0, lastColon) : rest;
     const good = typeof task.payload?.text === 'string' ? task.payload.text : undefined;
     if (!dealId || !good) return;
 
@@ -184,7 +208,7 @@ export class AutoDeliveryService extends Service {
     }
   }
 
-  private async deliverDeal(event: DealEvent): Promise<void> {
+  private async deliverDeal(event: DealEvent): Promise<boolean> {
     const rules = this.ctx.storage.getAutoDeliveries();
     const retryQueue = this.ctx.get('retryQueue', false);
     // One recorder per pass: a deal matched by two rules logs each fact once.
@@ -259,7 +283,7 @@ export class AutoDeliveryService extends Service {
           const remaining = await this.runExclusive(() => this.settleDelivered(i, key, good, event.deal.id));
           if (remaining === null) {
             this.log.warn(
-              `Товар «${good}» выдан, но резерв не найден в правиле авто-выдачи — проверьте остатки вручную`,
+              `Товар по сделке ${dealId} выдан, но резерв не найден в правиле авто-выдачи — проверьте остатки вручную`,
             );
             audit.record({
               action: 'delivery.sent',
@@ -274,7 +298,7 @@ export class AutoDeliveryService extends Service {
             });
           } else {
             this.log.info(
-              `Покупателю ${event.deal.user.username} выдан товар «${good}». Остаток: ${remaining}`,
+              `Покупателю ${event.deal.user.username} выдан поштучный товар по сделке ${dealId}. Остаток: ${remaining}`,
             );
             audit.record({
               action: 'delivery.sent',
@@ -294,7 +318,7 @@ export class AutoDeliveryService extends Service {
             });
             anyDelivered = true;
             this.log.warn(
-              `Товар «${good}» не отправлен (${sendError ?? 'sendMessage вернул null'}) — поставлен в очередь повторов и остаётся зарезервированным`,
+              `Товар по сделке ${dealId} не отправлен (${sendError ?? 'sendMessage вернул null'}) — поставлен в очередь повторов и остаётся зарезервированным`,
             );
             audit.record({
               action: 'delivery.queued',
@@ -324,7 +348,7 @@ export class AutoDeliveryService extends Service {
         } else {
           await this.runExclusive(() => this.releasePiece(i, key, good, event.deal.id));
           this.log.error(
-            `Товар «${good}» не отправлен (${sendError ?? 'sendMessage вернул null'}), очередь повторов недоступна — товар возвращён в остатки`,
+            `Товар по сделке ${dealId} не отправлен (${sendError ?? 'sendMessage вернул null'}), очередь повторов недоступна — товар возвращён в остатки`,
           );
           audit.record({
             action: 'delivery.failed',
@@ -396,6 +420,7 @@ export class AutoDeliveryService extends Service {
     }
 
     if (anyDelivered) this.ctx.storage.markDealDelivered(event.deal.id);
+    return anyDelivered;
   }
 
   /**
@@ -472,7 +497,7 @@ export class AutoDeliveryService extends Service {
         if (reserved.length === 0) delete rule.reserved;
         else rule.reserved = reserved;
       } else {
-        this.log.warn(`Резерв товара «${good}» не найден — ключ всё равно возвращён в остатки`);
+        this.log.warn(`Резерв по сделке ${dealId} не найден — ключ всё равно возвращён в остатки`);
       }
 
       const goods = rule.goods ?? [];
@@ -515,7 +540,9 @@ export class AutoDeliveryService extends Service {
         }
         if (back.length === 0) continue;
 
-        rule.goods = [...(rule.goods ?? []), ...back];
+        const existing = new Set(rule.goods ?? []);
+        const uniqueBack = back.filter((g) => !existing.has(g));
+        rule.goods = [...(rule.goods ?? []), ...uniqueBack];
         if (keep.length > 0) rule.reserved = keep;
         else delete rule.reserved;
         released += back.length;

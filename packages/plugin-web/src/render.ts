@@ -53,6 +53,14 @@ export interface BootErrorView {
   text: string;
 }
 
+export interface PluginWidgetView {
+  pluginId: string;
+  id: string;
+  title: string;
+  summary: string;
+  metrics?: Record<string, string | number>;
+}
+
 export interface OverviewView {
   version: string;
   uptimeSeconds: number;
@@ -64,6 +72,7 @@ export interface OverviewView {
   queue: QueueStatsView | null;
   plugins: { enabled: number; total: number };
   bootErrors: BootErrorView[];
+  widgets?: PluginWidgetView[];
 }
 
 const NAV = [
@@ -74,6 +83,7 @@ const NAV = [
   { href: '/audit', label: 'Аудит', key: 'audit' },
   { href: '/logs', label: 'Логи', key: 'logs' },
   { href: '/metrics', label: 'Метрики', key: 'metrics' },
+  { href: '/admin', label: 'Админка', key: 'admin' },
 ] as const;
 
 /**
@@ -91,6 +101,7 @@ const API_ENDPOINTS = [
   { path: '/audit', note: 'журнал аудита' },
   { path: '/api/audit', note: 'журнал аудита в JSON' },
   { path: '/metrics', note: 'метрики Prometheus' },
+  { path: '/api/widgets', note: 'виджеты внешних плагинов' },
   { path: '/events', note: 'поток Server-Sent Events' },
 ] as const;
 
@@ -223,6 +234,22 @@ export function renderOverview(view: OverviewView): string {
   <div class="card"><h2>Плагины</h2><p class="big">${view.plugins.enabled} / ${view.plugins.total}</p><p class="muted">включено / всего</p></div>
 </section>`;
 
+  const widgetsBlock =
+    view.widgets && view.widgets.length > 0
+      ? `<section class="grid">${view.widgets
+          .map((widget) => {
+            const metricsHtml = widget.metrics
+              ? `<dl>${Object.entries(widget.metrics)
+                  .map(
+                    ([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`,
+                  )
+                  .join('')}</dl>`
+              : '';
+            return `<div class="card"><h2>🧩 ${escapeHtml(widget.title)} <span class="muted">(${escapeHtml(widget.pluginId)})</span></h2><p>${escapeHtml(widget.summary)}</p>${metricsHtml}</div>`;
+          })
+          .join('\n')}</section>`
+      : '';
+
   const meta = `Версия ${escapeHtml(view.version)} · uptime ${view.uptimeSeconds} с · http://${escapeHtml(view.host)}:${view.port}`;
 
   return layout(
@@ -232,6 +259,7 @@ export function renderOverview(view: OverviewView): string {
     // including this one, and the overview does not repeat it.
     `<p class="muted">${meta}</p>
 ${cards}
+${widgetsBlock}
 <section class="card"><h2>Ошибки при запуске</h2>${errors}</section>`,
   );
 }

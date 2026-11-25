@@ -19,6 +19,9 @@ export class AutoWithdrawalService extends Service {
   static inject = ['storage', 'playerok'];
 
   private readonly log;
+  /** Short cooldown after a transient account-refresh failure so tick() retries without burning the 24h interval. */
+  private lastTransientFailureMs = 0;
+  private static readonly TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
 
   constructor(ctx: Context, config: AutoWithdrawalConfig = {}) {
     super(ctx, 'autoWithdrawal');
@@ -36,23 +39,37 @@ export class AutoWithdrawalService extends Service {
     const aw = this.ctx.storage.getConfig().playerok.auto_withdrawal;
     if (!aw.enabled) return;
     if (!isDue(aw.last_time, aw.interval, now)) return;
+    if (
+      this.lastTransientFailureMs > 0 &&
+      now.getTime() - this.lastTransientFailureMs < AutoWithdrawalService.TRANSIENT_COOLDOWN_MS
+    ) {
+      return;
+    }
     await this.requestWithdrawal(now);
   }
 
   public async requestWithdrawal(
     now: Date = new Date(),
   ): Promise<{ ok: boolean; amount: number; error?: string }> {
-    const cfg = this.ctx.storage.updateConfig((c) => {
-      c.playerok.auto_withdrawal.last_time = now.toISOString();
-    });
-    const aw = cfg.playerok.auto_withdrawal;
+    const aw = this.ctx.storage.getConfig().playerok.auto_withdrawal;
 
     let balance = 0;
     try {
       const account = await this.ctx.playerok.refreshAccount();
       if (!account) {
+        // Account fetch failed before any withdrawal call was attempted: keep last_time
+        // intact so a single transient 502/network hiccup does not burn the whole 24h window.
+        this.lastTransientFailureMs = now.getTime();
         throw new Error('Не удалось получить баланс PlayerOK (сессия истекла или нет сети)');
       }
+      this.lastTransientFailureMs = 0;
+
+      // Stamp the schedule window once the account is reachable (prevents 10s spam on
+      // low balance or missing credentials, and prevents overlapping withdrawal attempts).
+      this.ctx.storage.updateConfig((c) => {
+        c.playerok.auto_withdrawal.last_time = now.toISOString();
+      });
+
       balance = account.profile.balance?.withdrawable ?? 0;
 
       if (balance <= 500) {
