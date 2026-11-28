@@ -15,13 +15,35 @@ export function safePluginId(filename: string): string {
  * Validates external `.mjs`/`.js` plugin files inside an isolated Node subprocess
  * with a stripped environment and hard kill timeout before the main process imports them.
  */
+export function assertNoSymlinks(targetPath: string, depth = 0): void {
+  if (depth > 16) {
+    throw new Error(`Plugin path nesting exceeds limit: ${targetPath}`);
+  }
+  const st = fs.lstatSync(targetPath);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Symlinks are forbidden in plugin directory: ${targetPath}`);
+  }
+  if (st.isDirectory()) {
+    for (const entry of fs.readdirSync(targetPath)) {
+      assertNoSymlinks(path.join(targetPath, entry), depth + 1);
+    }
+  }
+}
+
 export class PluginSubprocessVerifier {
   constructor(private readonly backupDir: string) {}
 
   public async verify(filePath: string, timeoutMs = 15_000): Promise<PluginCheckResult> {
+    const resolvedFile = path.resolve(filePath);
+    const resolvedDir = path.dirname(resolvedFile);
+    assertNoSymlinks(resolvedFile);
+    assertNoSymlinks(resolvedDir);
+    const realFile = fs.realpathSync(resolvedFile);
+    const realDir = fs.realpathSync(resolvedDir);
+
     const id = safePluginId(filePath);
     const hasBackup = fs.existsSync(path.join(this.backupDir, `${id}.mjs`));
-    const fileUrl = pathToFileURL(path.resolve(filePath)).href;
+    const fileUrl = pathToFileURL(realFile).href;
 
     const script = `
       const mod = await import(${JSON.stringify(fileUrl)});
@@ -34,13 +56,18 @@ export class PluginSubprocessVerifier {
     `;
 
     return new Promise((resolve) => {
-      // Strip PKH_* secrets from subprocess env during verification
-      const cleanEnv: NodeJS.ProcessEnv = {};
-      for (const [k, v] of Object.entries(process.env)) {
-        if (!k.startsWith('PKH_')) cleanEnv[k] = v;
+      // Minimal scrubbed environment: zero host secrets passed to untrusted plugin verifier
+      const cleanEnv: NodeJS.ProcessEnv = { NODE_ENV: 'production' };
+      const nodeArgs: string[] = ['--max-old-space-size=64'];
+      const hasPermFlag =
+        typeof process.allowedNodeEnvironmentFlags?.has === 'function' &&
+        process.allowedNodeEnvironmentFlags.has('--permission');
+      if (hasPermFlag) {
+        nodeArgs.push('--permission', `--allow-fs-read=${realDir}/`);
       }
+      nodeArgs.push('--input-type=module', '-e', script);
 
-      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      const child = spawn(process.execPath, nodeArgs, {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: cleanEnv,
       });

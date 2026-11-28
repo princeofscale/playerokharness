@@ -34,9 +34,15 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           ARCHIVE="playerokharness-${TAG}.tar.gz"
+          # tools/ обязателен: без python-sidecar pokshield архив не умеет обходить
+          # DDoS-Guard, хотя README обещает обход из коробки (venv/Docker).
+          # packages/*/node_modules tar отсекает сам: unanchored-шаблон node_modules
+          # матчит любой компонент пути. А *.tsbuildinfo нужно исключить явно —
+          # иначе у получателя tsc сочтёт сборку свежей и не выпустит dist.
           tar --exclude='./node_modules' --exclude='./.git' --exclude='./coverage' \
+            --exclude='*.tsbuildinfo' --exclude='__pycache__' --exclude='*.pyc' --exclude='*/.venv' \
             -czf "${ARCHIVE}" package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json \
-            Dockerfile docker-compose.yml README.md LICENSE scripts plugins-example packages
+            Dockerfile docker-compose.yml .dockerignore README.md LICENSE scripts plugins-example packages tools
           sha256sum "${ARCHIVE}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 

@@ -11,6 +11,7 @@ export * from './metrics.js';
 export * from './render.js';
 export * from './service.js';
 export * from './sse-hub.js';
+export { WEB_THEME_INIT, WEB_UI_CSS, renderWebHeader } from './ui-theme.js';
 
 /**
  * Plain Cordis component wrapper, so the dashboard can be mounted from a plugin

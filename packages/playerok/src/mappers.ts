@@ -101,6 +101,9 @@ export function mapItem(it: ItemNode | null | undefined): MyItem {
     priority: (it?.priority as PriorityTypes) ?? PriorityTypes.DEFAULT,
     status: (it?.status as ItemStatuses) ?? ItemStatuses.APPROVED,
     sequence: it?.sequence ?? null,
+    createdAt: it?.createdAt ?? null,
+    updatedAt: it?.updatedAt ?? null,
+    statusExpirationDate: it?.statusExpirationDate ?? null,
     mayBePublished: it?.mayBePublished ?? true,
     user: it?.user ? mapUser(it.user) : null,
     category: it?.category

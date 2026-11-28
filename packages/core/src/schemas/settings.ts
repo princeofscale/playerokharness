@@ -1,4 +1,13 @@
 import { z } from 'zod';
+import {
+  ANTIBOT_MAX_ATTEMPTS_LIMIT,
+  ANTIBOT_MODES,
+  normalizeAntibotMaxAttempts,
+  normalizeAntibotMode,
+  normalizeAntibotProviders,
+  normalizeBooleanFlag,
+  type AntibotMode,
+} from '../utils/validators.js';
 
 export const BoundItemSchema = z.object({
   id: z.string(),
@@ -15,14 +24,92 @@ export const ItemBindingSchema = z.object({
 
 export type ItemBinding = z.infer<typeof ItemBindingSchema>;
 
+/**
+ * Полный набор настроек antibot-слоя `playerok.api.antibot` — контракт с
+ * `@pkh/adapter` (`AntibotOptions`). Функция, а не константа: схема и
+ * DEFAULT_CONFIG получают независимые объекты, чтобы изменяемое значение
+ * одного не протекало в другой.
+ */
+interface AntibotConfigDefaults {
+  enabled: boolean;
+  mode: AntibotMode;
+  python: string;
+  impersonate: string;
+  port: number;
+  providers: string[];
+  max_attempts: number;
+  browser: { enabled: boolean; chrome: string };
+  flaresolverr: { enabled: boolean; url: string };
+}
+
+function createAntibotDefaults(): AntibotConfigDefaults {
+  return {
+    enabled: true,
+    mode: 'auto',
+    python: '',
+    impersonate: '',
+    port: 0,
+    providers: [],
+    max_attempts: 0,
+    browser: { enabled: true, chrome: '' },
+    flaresolverr: { enabled: false, url: '' },
+  };
+}
+
 export const BotConfigSchema = z.object({
   playerok: z.object({
     api: z.object({
       cookies: z.string().default(''),
-      user_agent: z.string().default(''),
       proxy: z.string().default(''),
       requests_timeout: z.number().int().positive().default(30),
-    }).default({ cookies: '', user_agent: '', proxy: '', requests_timeout: 30 }),
+      /**
+       * Контролируемый обход антибота DDoS-Guard через локальный python-sidecar
+       * (curl_cffi, TLS-отпечаток реального Chrome). Старые settings.yaml без этого
+       * блока продолжают парситься за счёт значений по умолчанию.
+       */
+      antibot: z.object({
+        enabled: z.boolean().default(true),
+        // Нормализуем опечатки (например, mode: "bogus" -> "auto"), чтобы одна
+        // строка не роняла весь settings.yaml в DEFAULT_CONFIG.
+        mode: z.preprocess((value) => normalizeAntibotMode(value), z.enum(ANTIBOT_MODES)).default('auto'),
+        /** Путь к python с установленным curl_cffi; пусто — автопоиск venv/python3. */
+        python: z.string().default(''),
+        /** Профиль TLS-отпечатка; пусто — безопасная ротация профилей. */
+        impersonate: z.string().default(''),
+        /** Порт sidecar на loopback; 0 — свободный порт выбирается автоматически. */
+        port: z.number().int().min(0).max(65535).default(0),
+        /**
+         * Порядок обхода (curl-cffi, browser, flaresolverr, direct). Пусто — дефолтная
+         * цепочка адаптера. Нормализация trim/lowercase/дедуп сохраняет порядок, а
+         * неизвестные имена не выбрасывает: их отфильтрует цепочка с предупреждением.
+         */
+        providers: z.preprocess(normalizeAntibotProviders, z.array(z.string())).default([]),
+        /**
+         * Сколько провайдеров максимум пробовать на запрос; 0 — всех. Мусор вроде
+         * «много» или 42 не роняет конфиг: значение откатывается к 0 (все).
+         */
+        max_attempts: z
+          .preprocess((value) => normalizeAntibotMaxAttempts(value), z.number().int().min(0).max(ANTIBOT_MAX_ATTEMPTS_LIMIT))
+          .default(0),
+        /** Браузерный провайдер (headless Chrome по CDP). */
+        browser: z.object({
+          enabled: z.preprocess((value) => normalizeBooleanFlag(value, true), z.boolean()).default(true),
+          /** Путь к Chrome; пусто — PKH_ANTIBOT_CHROME → PKH_CHROME → системные пути. */
+          chrome: z.string().default(''),
+        }).default(createAntibotDefaults().browser),
+        /** Внешний решатель FlareSolverr (контейнер/отдельный хост). */
+        flaresolverr: z.object({
+          enabled: z.preprocess((value) => normalizeBooleanFlag(value, false), z.boolean()).default(false),
+          /** Адрес сервиса; пусто — env PKH_ANTIBOT_FLARESOLVERR_URL. */
+          url: z.string().default(''),
+        }).default(createAntibotDefaults().flaresolverr),
+      }).default(createAntibotDefaults()),
+    }).default({
+      cookies: '',
+      proxy: '',
+      requests_timeout: 30,
+      antibot: createAntibotDefaults(),
+    }),
     watermark: z.object({
       enabled: z.boolean().default(true),
       value: z.string().default('©️ PlayerOK Harness'),
@@ -183,7 +270,8 @@ export const BotConfigSchema = z.object({
     trusted: z.array(z.string()).default([]),
     required: z.array(z.string()).default([]),
     strict_integrity: z.boolean().default(false),
-  }).default({ trusted: [], required: [], strict_integrity: false }),
+    isolate_untrusted: z.boolean().default(false),
+  }).default({ trusted: [], required: [], strict_integrity: false, isolate_untrusted: false }),
   web: z.object({
     enabled: z.boolean().default(false),
     host: z.string().default('127.0.0.1'),
@@ -238,6 +326,8 @@ export const AutoDeliveryRuleSchema = ItemBindingSchema.extend({
   goods: z.array(z.string()).optional(),
   /** Keys in flight for a specific deal; never handed to another buyer. */
   reserved: z.array(AutoDeliveryReservationSchema).optional(),
+  /** Keys with indeterminate send outcome; excluded from auto-return until operator checks. */
+  quarantined: z.array(AutoDeliveryReservationSchema).optional(),
   message: z.array(z.string()).optional(),
 });
 export type AutoDeliveryRule = z.infer<typeof AutoDeliveryRuleSchema>;
@@ -284,6 +374,7 @@ export const CachedOrderSchema = z.object({
   id: z.string(),
   price: z.number(),
   status: z.string(),
+  hasProblem: z.boolean().optional(),
   date: z.string(),
   item_id: z.string(),
   item_name: z.string(),
@@ -318,9 +409,18 @@ export const BootMarkerSchema = z.object({
 });
 export type BootMarker = z.infer<typeof BootMarkerSchema>;
 
+export const OperationIntentSchema = z.object({
+  status: z.enum(['SUBMITTING', 'COMPLETED', 'FAILED']),
+  leaseEpoch: z.number().int().nonnegative().default(0),
+  detail: z.string().default(''),
+  updatedAtMs: z.number().int().nonnegative(),
+});
+export type OperationIntent = z.infer<typeof OperationIntentSchema>;
+
 export const IdempotencyStoreSchema = z.object({
   delivered_deals: z.record(z.string(), z.string()).default({}),
   completed_deals: z.record(z.string(), z.string()).default({}),
+  intents: z.record(z.string(), OperationIntentSchema).optional(),
 });
 export type IdempotencyStore = z.infer<typeof IdempotencyStoreSchema>;
 
@@ -328,9 +428,9 @@ export const DEFAULT_CONFIG: BotConfig = {
   playerok: {
     api: {
       cookies: '',
-      user_agent: '',
       proxy: '',
       requests_timeout: 30,
+      antibot: createAntibotDefaults(),
     },
     watermark: {
       enabled: true,
@@ -424,6 +524,7 @@ export const DEFAULT_CONFIG: BotConfig = {
     trusted: [],
     required: [],
     strict_integrity: false,
+    isolate_untrusted: false,
   },
   web: {
     enabled: false,

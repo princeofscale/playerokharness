@@ -17,12 +17,53 @@ const LEVEL_LABELS: Record<string, string> = {
   debug: 'DEBUG',
 };
 
+const LEVEL_ICONS: Record<string, string> = {
+  error: '✖',
+  warn: '▲',
+  info: '●',
+  debug: '·',
+};
+
 const LEVEL_COLORS: Record<string, string> = {
-  error: '\x1b[91m',
-  warn: '\x1b[93m',
-  info: '\x1b[96m',
+  error: '\x1b[1;91m',
+  warn: '\x1b[1;93m',
+  info: '\x1b[1;96m',
   debug: '\x1b[90m',
 };
+
+const SCOPE_LABELS: Record<string, string> = {
+  pkh: 'Система',
+  playerok: 'PlayerOK',
+  webDashboard: 'Веб-панель',
+  'automation.bump': 'Поднятие',
+  'automation.restore': 'Восстановление',
+  'automation.delivery': 'Автовыдача',
+  'automation.complete': 'Автоподтв.',
+  'automation.withdrawal': 'Автовывод',
+  'automation.messages': 'Сообщения',
+  'automation.blacklist': 'Чёрный список',
+  'automation.notifications': 'Уведомления',
+  'automation.orders': 'Заказы',
+  retryQueue: 'Очередь',
+  analytics: 'Аналитика',
+  config: 'Конфиг',
+  telegram: 'Telegram',
+  plugins: 'Плагины',
+  audit: 'Аудит',
+  updater: 'Обновления',
+};
+
+const SCOPE_COLORS: Record<string, string> = {
+  'automation.bump': '\x1b[92m',
+  'automation.restore': '\x1b[95m',
+  'automation.delivery': '\x1b[92m',
+  retryQueue: '\x1b[33m',
+  playerok: '\x1b[94m',
+  webDashboard: '\x1b[36m',
+};
+
+const DIM = '\x1b[90m';
+const BOLD_WHITE = '\x1b[97m';
 const RESET = '\x1b[0m';
 
 /**
@@ -48,6 +89,7 @@ export function redactSecrets(input: string): string {
   return input
     .replace(/\b\d{7,12}:[A-Za-z0-9_-]{35}\b/g, '[REDACTED_TG_TOKEN]')
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
+    .replace(/((?:https?|socks[45]?):\/\/[^:@/\s]+:)([^@/\s]+)@/gi, '$1[REDACTED]@')
     .replace(QUOTED_DOUBLE_RE, '$1"[REDACTED]"')
     .replace(QUOTED_SINGLE_RE, "$1'[REDACTED]'")
     .replace(BARE_SECRET_RE, '$1[REDACTED]');
@@ -72,6 +114,24 @@ function formatTimestamp(ts: number): string {
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatShortTime(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatPrettyConsoleLine(ts: number, type: string, scope: string, text: string): string {
+  const time = formatShortTime(ts);
+  const icon = LEVEL_ICONS[type] ?? '●';
+  const label = LEVEL_LABELS[type] ?? type.toUpperCase().padEnd(5);
+  const levelColor = LEVEL_COLORS[type] ?? '';
+  const friendlyScope = SCOPE_LABELS[scope] ?? scope;
+  const scopeColor = SCOPE_COLORS[scope] ?? '\x1b[37m';
+  const paddedScope = friendlyScope.padEnd(14);
+  const msgColor = type === 'error' ? '\x1b[91m' : type === 'warn' ? '\x1b[33m' : type === 'debug' ? DIM : BOLD_WHITE;
+  return `${DIM}${time}${RESET} ${levelColor}${icon} ${label}${RESET} ${scopeColor}${paddedScope}${RESET} ${DIM}│${RESET} ${msgColor}${text}${RESET}`;
 }
 
 export class LogSinkService extends Service {
@@ -102,7 +162,32 @@ export class LogSinkService extends Service {
         write: (line: string) => {
           this.lastJsonLine = line.trimEnd();
           if (!this.silentConsole) {
-            process.stdout.write(line);
+            if (process.stdout.isTTY && process.env.PKH_LOG_RAW_JSON !== '1') {
+              try {
+                const parsed = JSON.parse(line) as {
+                  level?: number;
+                  time?: string | number;
+                  scope?: string;
+                  msg?: string;
+                };
+                const type =
+                  (parsed.level ?? 30) >= 50
+                    ? 'error'
+                    : (parsed.level ?? 30) >= 40
+                      ? 'warn'
+                      : (parsed.level ?? 30) < 30
+                        ? 'debug'
+                        : 'info';
+                const ts = parsed.time ? Date.parse(String(parsed.time)) || Date.now() : Date.now();
+                process.stdout.write(
+                  `${formatPrettyConsoleLine(ts, type, parsed.scope || 'pkh', parsed.msg || '')}\n`,
+                );
+              } catch {
+                process.stdout.write(line);
+              }
+            } else {
+              process.stdout.write(line);
+            }
           }
           try {
             fs.appendFileSync(this.logFilePath, line, 'utf8');
@@ -156,12 +241,12 @@ export class LogSinkService extends Service {
 
     const ts = formatTimestamp(message.ts);
     const label = LEVEL_LABELS[message.type] ?? message.type.toUpperCase();
+    const friendlyScope = SCOPE_LABELS[scope] ?? scope;
 
-    const plainLine = `[${ts}] [${label}] [${scope}] ${text}`;
+    const plainLine = `[${ts}] [${label}] [${friendlyScope}] ${text}`;
 
     if (!this.silentConsole) {
-      const color = LEVEL_COLORS[message.type] ?? '';
-      const coloredLine = `\x1b[90m[${ts}]${RESET} ${color}[${label}]${RESET} \x1b[37m[${scope}]${RESET} ${text}`;
+      const coloredLine = formatPrettyConsoleLine(message.ts, message.type, scope, text);
       if (message.type === 'error') {
         console.error(coloredLine);
       } else if (message.type === 'warn') {

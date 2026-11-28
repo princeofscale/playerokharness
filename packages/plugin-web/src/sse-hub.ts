@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Logger } from 'cordis';
 
@@ -36,12 +37,17 @@ export class SseEventHub {
   private readonly streams = new Set<ServerResponse>();
   private readonly streamTimers = new Map<ServerResponse, NodeJS.Timeout>();
   private readonly eventBuffer: BufferedEventFrame[] = [];
+  private readonly bootEpoch = crypto.randomBytes(4).toString('hex');
   private nextEventId = 0;
 
   constructor(
     public readonly heartbeatMs: number,
     private readonly log: Logger,
   ) {}
+
+  public get epoch(): string {
+    return this.bootEpoch;
+  }
 
   public get openStreams(): number {
     return this.streams.size;
@@ -84,7 +90,7 @@ export class SseEventHub {
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
-    res.write(': connected\n\n');
+    res.write(`: connected epoch=${this.bootEpoch}\n\n`);
     this.streams.add(res);
 
     const cleanup = () => this.dropStream(res);
@@ -138,26 +144,57 @@ export class SseEventHub {
     }
   }
 
-  private readLastEventId(req: IncomingMessage, url: URL): number | null {
+  private readLastEventId(
+    req: IncomingMessage,
+    url: URL,
+  ): { epoch?: string; seq: number } | null {
     const header = req.headers['last-event-id'];
     const raw =
       typeof header === 'string' && header.trim().length > 0
         ? header
         : url.searchParams.get('lastEventId');
     if (raw === null) return null;
-    const parsed = Number.parseInt(raw.trim(), 10);
-    return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+    const trimmed = raw.trim();
+    const epochMatch = /^([a-f0-9]+):(\d+)$/i.exec(trimmed);
+    if (epochMatch) {
+      const seq = Number.parseInt(epochMatch[2], 10);
+      return Number.isInteger(seq) && seq >= 0 ? { epoch: epochMatch[1], seq } : null;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isInteger(parsed) && parsed >= 0 ? { seq: parsed } : null;
   }
 
-  private replayAfter(res: ServerResponse, lastEventId: number): void {
+  private replayAfter(res: ServerResponse, cursor: { epoch?: string; seq: number }): void {
+    const oldestBufferedId = this.eventBuffer.length > 0 ? this.eventBuffer[0].id : 0;
+    const epochMismatch = Boolean(cursor.epoch && cursor.epoch !== this.bootEpoch);
+    const counterReset = cursor.seq > this.nextEventId;
+    const bufferGap =
+      cursor.seq > 0 &&
+      this.eventBuffer.length > 0 &&
+      oldestBufferedId > cursor.seq + 1;
+
+    if (epochMismatch || counterReset || bufferGap) {
+      const reason = epochMismatch
+        ? 'epoch_mismatch'
+        : counterReset
+          ? 'counter_reset'
+          : 'buffer_gap';
+      this.writeFrame(
+        res,
+        `event: resync-required\ndata: ${JSON.stringify({ reason, bootEpoch: this.bootEpoch, latestId: this.nextEventId })}\n\n`,
+      );
+      this.log.debug(`SSE resync-required (${reason}) для cursor=${cursor.seq}`);
+      return;
+    }
+
     let replayed = 0;
     for (const frame of this.eventBuffer) {
-      if (frame.id <= lastEventId) continue;
+      if (frame.id <= cursor.seq) continue;
       this.writeFrame(res, formatEventFrame(frame));
       replayed += 1;
     }
     this.log.debug(
-      `Поток SSE продолжен с id ${lastEventId}: повторов ${replayed}, в буфере ${this.eventBuffer.length}`,
+      `Поток SSE продолжен с id ${cursor.seq}: повторов ${replayed}, в буфере ${this.eventBuffer.length}`,
     );
   }
 }

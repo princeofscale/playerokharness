@@ -128,6 +128,9 @@ describe('pkh doctor report (--json source)', () => {
     expect(report.dataDirExists).toBe(true);
     expect(report.checks.map((c) => c.id)).toEqual([
       'node',
+      'sqlite-wal',
+      'pokshield',
+      'web-security',
       'data-dir',
       'telegram-token',
       'playerok-cookies',

@@ -42,6 +42,18 @@ type ReserveOutcome =
   | { kind: 'already' }
   | { kind: 'missing' };
 
+/** Network/timeout failures where a key might already have reached PlayerOK before the error. */
+function isIndeterminateSendError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '').toLowerCase()
+      : '';
+  return /timeout|timed out|etimedout|abort|econnreset|socket hang up|fetch failed|network/.test(
+    `${msg} ${code}`,
+  );
+}
+
 /**
  * Finds the rule a reservation belongs to. The index is only trusted while its
  * binding key still matches: between the read of the rule list and the settle there
@@ -272,9 +284,11 @@ export class AutoDeliveryService extends Service {
         // --- no lock: the network call of one deal must not block any other deal ---
         let sent: ChatMessage | null = null;
         let sendError: string | undefined;
+        let sendErrorObj: unknown;
         try {
           sent = await this.ctx.playerok.sendMessage(event.chat.id, good);
         } catch (err) {
+          sendErrorObj = err;
           sendError = err instanceof Error ? err.message : String(err);
         }
 
@@ -346,15 +360,28 @@ export class AutoDeliveryService extends Service {
             });
           }
         } else {
-          await this.runExclusive(() => this.releasePiece(i, key, good, event.deal.id));
-          this.log.error(
-            `Товар по сделке ${dealId} не отправлен (${sendError ?? 'sendMessage вернул null'}), очередь повторов недоступна — товар возвращён в остатки`,
-          );
+          const effectiveErr = sendErrorObj ?? this.ctx.playerok.getLastSendError?.();
+          const effectiveErrMsg =
+            sendError ?? (effectiveErr instanceof Error ? effectiveErr.message : effectiveErr ? String(effectiveErr) : undefined);
+          const indeterminate = isIndeterminateSendError(effectiveErr);
+          if (indeterminate) {
+            await this.runExclusive(() => this.quarantinePiece(i, key, good, event.deal.id));
+            this.log.error(
+              `Товар по сделке ${dealId} не подтверждён (${effectiveErrMsg ?? 'network timeout'}), очередь повторов недоступна — ключ переведён в карантин (не возвращён в продажу)`,
+            );
+          } else {
+            await this.runExclusive(() => this.releasePiece(i, key, good, event.deal.id));
+            this.log.error(
+              `Товар по сделке ${dealId} не отправлен (${effectiveErrMsg ?? 'sendMessage вернул null'}), очередь повторов недоступна — товар возвращён в остатки`,
+            );
+          }
           audit.record({
             action: 'delivery.failed',
             outcome: 'failed',
-            title: `Сделка ${dealId}: товар не отправлен, очередь повторов недоступна`,
-            details: { dealId, itemId, amount, reason: 'send_failed' },
+            title: indeterminate
+              ? `Сделка ${dealId}: неопределённый результат отправки, ключ в карантине`
+              : `Сделка ${dealId}: товар не отправлен, очередь повторов недоступна`,
+            details: { dealId, itemId, amount, reason: indeterminate ? 'quarantined' : 'send_failed' },
           });
         }
       } else {
@@ -503,6 +530,31 @@ export class AutoDeliveryService extends Service {
       const goods = rule.goods ?? [];
       if (!goods.includes(good)) goods.push(good);
       rule.goods = goods;
+    });
+  }
+
+  /**
+   * Moves an indeterminate-outcome key out of `reserved` into `quarantined` so it is
+   * never auto-sold to a second buyer without manual verification.
+   */
+  private quarantinePiece(index: number, key: string, good: string, dealId: string): void {
+    this.ctx.storage.update<AutoDeliveryRule[]>(AUTO_DELIVERY_STORE, (list) => {
+      const rule = locateRule(list, index, key);
+      if (!rule) return;
+      const reserved = rule.reserved ?? [];
+      const reservedIndex = reserved.findIndex((entry) => entry.good === good && entry.dealId === dealId);
+      let entry: AutoDeliveryReservation = { good, dealId, at: new Date().toISOString() };
+      if (reservedIndex !== -1) {
+        entry = reserved[reservedIndex] ?? entry;
+        reserved.splice(reservedIndex, 1);
+        if (reserved.length === 0) delete rule.reserved;
+        else rule.reserved = reserved;
+      }
+      const quarantined = rule.quarantined ?? [];
+      if (!quarantined.some((q) => q.good === good && q.dealId === dealId)) {
+        quarantined.push(entry);
+      }
+      rule.quarantined = quarantined;
     });
   }
 

@@ -8,6 +8,13 @@ updates:
     groups:
       dev-tools:
         dependency-type: "development"
+  - package-ecosystem: "pip"
+    # Единственная python-зависимость проекта — curl_cffi sidecar'а pokshield
+    # (tools/pokshield не входит в pnpm-workspace, поэтому npm-экосистема его не видит).
+    directory: "/tools/pokshield"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

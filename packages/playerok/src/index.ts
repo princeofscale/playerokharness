@@ -1,5 +1,6 @@
 export * from './errors.js';
 export * from './http-client.js';
+export * from './antibot/index.js';
 export * from './ws-client.js';
 export * from './mappers.js';
 export * from './metrics-tracker.js';

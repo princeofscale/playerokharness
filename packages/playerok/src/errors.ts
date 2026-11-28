@@ -14,7 +14,7 @@ export class UnauthorizedError extends PlayerokError {
 
 export class BotCheckDetectedError extends PlayerokError {
   constructor(
-    message = 'PlayerOK вернул антибот-проверку (Cloudflare/DDoS-Guard). Автоматический обход не выполняется; обновите сессию или проверьте доступность.',
+    message = 'PlayerOK вернул антибот-проверку (Cloudflare/DDoS-Guard): обход через curl_cffi недоступен или не сработал; проверьте python/curl_cffi и playerok.api.antibot.mode',
   ) {
     super(message);
     this.name = 'BotCheckDetectedError';
@@ -30,6 +30,18 @@ export class RequestFailedError extends PlayerokError {
     this.name = 'RequestFailedError';
     this.statusCode = statusCode;
     this.responseBody = responseBody;
+  }
+}
+
+/**
+ * Локальный python-sidecar (pokshield / curl_cffi) не запустился, не ответил
+ * или ответил не по протоколу. Транспорт в этом случае деградирует к прямому
+ * HTTP и пробрасывает исходную ошибку PlayerOK.
+ */
+export class AntibotUnavailableError extends PlayerokError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AntibotUnavailableError';
   }
 }
 

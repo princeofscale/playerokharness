@@ -22,8 +22,9 @@ import {
   type UserProfile,
   type VerifiedCard,
 } from '@pkh/core';
+import { AntibotManager, type AntibotOptions } from './antibot/manager.js';
 import { RequestFailedError, UnauthorizedError } from './errors.js';
-import { GraphQLHttpClient } from './http-client.js';
+import { DEFAULT_PLAYEROK_USER_AGENT, GraphQLHttpClient } from './http-client.js';
 import {
   ContractDriftGuard,
   mapChat,
@@ -80,6 +81,7 @@ import type {
   RequestStats,
   RequestWithdrawalParams,
   SendMessageParams,
+  TransportDiagnostics,
   UpdateItemParams,
 } from './transport.js';
 
@@ -87,14 +89,23 @@ export { MAX_CONTRACT_ISSUES };
 
 export interface GraphQLTransportOptions {
   baseUrl?: string;
+  /** Базовый URL сервиса авторизации (по умолчанию `https://sapi.playerok.com` для playerok.com). */
+  authBaseUrl?: string | null;
   wsUrl?: string;
   cookies: string;
-  userAgent?: string;
   proxy?: string;
   timeoutMs?: number;
   reviewPollIntervalMs?: number;
   newDealsPollIntervalMs?: number;
   wsPingIntervalMs?: number;
+  /** Колбэк при автоматическом обновлении cookies (`access`, `refresh`, `__ddg*`). */
+  onCookiesUpdated?: (cookieHeader: string, changedNames: string[]) => void;
+  /** Логгер транспорта. */
+  logger?: {
+    info?(message: string): void;
+    warn?(message: string): void;
+    debug?(message: string): void;
+  };
   /**
    * Outbound HTTP throttle (persisted GET, POST mutation, multipart upload,
    * file download). `capacity: 0` disables it, e.g. in tests.
@@ -105,6 +116,16 @@ export interface GraphQLTransportOptions {
    * `capacity: 0` disables it.
    */
   wsRateLimit?: RateLimitOptions;
+  /**
+   * Контролируемый обход DDoS-Guard цепочкой провайдеров: локальный python-sidecar
+   * (pokshield / curl_cffi с TLS-отпечатком Chrome), headless Chrome по CDP и
+   * внешний FlareSolverr. `off`/отсутствие сохраняют прямой HTTP; `auto`
+   * переключается на цепочку при первом `BotCheckDetectedError` (sticky, один
+   * ретрай); `always` использует цепочку с первого запроса. WS-подписки слой не
+   * затрагивает. Если ни один провайдер не готов, слой деградирует к прямому HTTP
+   * и исходный `BotCheckDetectedError` пробрасывается наружу.
+   */
+  antibot?: AntibotOptions;
 }
 
 /** Default HTTP budget: burst 12, sustained 6 requests/second. */
@@ -148,7 +169,6 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
   private readonly baseUrl: string;
   private readonly wsUrl: string;
   private readonly cookieHeader: string;
-  private readonly userAgent: string;
   private readonly proxyUrl: string | null;
   private readonly reviewPollIntervalMs: number;
   private readonly newDealsPollIntervalMs: number;
@@ -168,7 +188,10 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
   private readonly wsLimiter: TokenBucket;
   private readonly metrics: OutboundMetricsTracker;
   private readonly http: GraphQLHttpClient;
+  private readonly antibotManager: AntibotManager | null;
   private wsClient: GraphQLWsClient | null = null;
+  private driftEventsTotal = 0;
+  private safeReadOnlyMode = false;
 
   constructor(options: GraphQLTransportOptions) {
     this.baseUrl = (options.baseUrl ?? 'https://playerok.com').replace(/\/+$/, '');
@@ -177,8 +200,6 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
     this.cookieHeader = Object.entries(parsedCookies)
       .map(([k, v]) => `${k}=${v}`)
       .join('; ');
-    this.userAgent =
-      options.userAgent || 'PlayerokHarness/2.0 (Node.js; standard HTTP/GraphQL client)';
     this.proxyUrl = normalizeProxyUrl(options.proxy);
     const timeoutMs = options.timeoutMs ?? 30_000;
     this.reviewPollIntervalMs = options.reviewPollIntervalMs ?? 30_000;
@@ -195,15 +216,49 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
       name: 'playerok-ws',
     });
     this.metrics = new OutboundMetricsTracker(this.httpLimiter, this.wsLimiter);
+    // Слой не создаётся вовсе, когда выключен настройками: тогда транспорт
+    // побайтно ведёт себя как до появления antibot.
+    const userOnCookiesUpdated = options.antibot?.onCookiesUpdated;
+    this.antibotManager =
+      options.antibot &&
+      options.antibot.enabled !== false &&
+      (options.antibot.mode ?? 'auto') !== 'off'
+        ? new AntibotManager({
+            ...options.antibot,
+            onCookiesUpdated: (header, names) => {
+              this.http?.mergeCookies(header, true);
+              userOnCookiesUpdated?.(header, names);
+            },
+          })
+        : null;
     this.http = new GraphQLHttpClient({
       baseUrl: this.baseUrl,
+      authBaseUrl: options.authBaseUrl,
       cookieHeader: this.cookieHeader,
-      userAgent: this.userAgent,
       proxyUrl: this.proxyUrl,
       timeoutMs,
       limiter: this.httpLimiter,
       metrics: this.metrics,
+      antibot: this.antibotManager ?? undefined,
+      onCookiesUpdated: options.onCookiesUpdated,
+      fullQueries: GQL_QUERIES,
+      logger: options.logger ?? options.antibot?.logger,
     });
+  }
+
+  /** Проактивно обновляет `access`-токен по `refresh`, если срок его действия подходит к концу. */
+  public refreshSession(): Promise<boolean> {
+    return this.http.ensureFreshAccess();
+  }
+
+  /** Текущая строка cookies клиента (с учётом автоматических обновлений). */
+  public getCurrentCookies(): string {
+    return this.http.getCookieHeader();
+  }
+
+  /** Антибот-слой транспорта (null при `mode: 'off'`): health, impersonate, lastResult. */
+  public getAntibotManager(): AntibotManager | null {
+    return this.antibotManager;
   }
 
   private fetchRaw(url: string, init: RequestInit): Promise<Response> {
@@ -219,7 +274,29 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
   }
 
   private guard<T>(op: string, schema: z.ZodType<T>, data: unknown): T {
-    return this.contractGuard.guard(op, schema, data);
+    const before = this.contractGuard.getIssues().length;
+    const result = this.contractGuard.guard(op, schema, data);
+    const after = this.contractGuard.getIssues().length;
+    if (after > before) {
+      this.driftEventsTotal += 1;
+      if (op === 'updateDeal' || op === 'requestWithdrawal' || op === 'createChatMessage') {
+        this.safeReadOnlyMode = true;
+      }
+    }
+    return result;
+  }
+
+  public getDiagnostics(): TransportDiagnostics {
+    return {
+      wsState: this.wsClient?.state ?? 'down',
+      safeReadOnly: this.safeReadOnlyMode,
+      driftEventsTotal: this.driftEventsTotal,
+      antibot: this.antibotManager?.getDiagnostics() ?? null,
+    };
+  }
+
+  public clearSafeReadOnly(): void {
+    this.safeReadOnlyMode = false;
   }
 
   /** Recent response-contract issues observed at the GraphQL/WS boundary. */
@@ -393,7 +470,7 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
     return this.track('downloadFile', async () => {
       const resp = await this.fetchRaw(url, {
         method: 'GET',
-        headers: { 'user-agent': this.userAgent },
+        headers: { 'user-agent': DEFAULT_PLAYEROK_USER_AGENT },
       });
       if (!resp.ok) {
         throw new RequestFailedError(resp.status, `Не удалось скачать файл ${url}: HTTP ${resp.status}`);
@@ -702,6 +779,7 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
       await this.persistedQuery<unknown>('transactions', {
         pagination: { first: count, after: afterCursor ?? null },
         filter: { userId: this.accountId },
+        hasSupportAccess: false,
       }),
     );
     return {
@@ -932,7 +1010,16 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
         const last = chat.lastMessage;
         if (!last) continue;
         const lastTs = Date.parse(last.createdAt);
-        if (!Number.isNaN(lastTs) && lastTs >= cutoff && last.text === '{{ITEM_PAID}}') {
+        const token = last.text?.trim() ?? '';
+        const isTrackedToken =
+          token === '{{ITEM_PAID}}' ||
+          token === '{{ITEM_SENT}}' ||
+          token === '{{DEAL_CONFIRMED}}' ||
+          token === '{{DEAL_CONFIRMED_AUTOMATICALLY}}' ||
+          token === '{{DEAL_ROLLED_BACK}}' ||
+          token === '{{DEAL_HAS_PROBLEM}}' ||
+          token === '{{DEAL_PROBLEM_RESOLVED}}';
+        if (!Number.isNaN(lastTs) && lastTs >= cutoff && isTrackedToken) {
           if (this.claimMessageId(last.id)) {
             const events = await this.mapMessageToEvents(last, chat);
             for (const ev of events) await handler(ev);
@@ -1009,8 +1096,7 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
     this.wsClient = new GraphQLWsClient({
       wsUrl: this.wsUrl,
       baseUrl: this.baseUrl,
-      cookieHeader: this.cookieHeader,
-      userAgent: this.userAgent,
+      cookieHeader: () => this.http.getCookieHeader(),
       proxyUrl: this.proxyUrl,
       pingIntervalMs: this.wsPingIntervalMs,
       limiter: this.wsLimiter,
@@ -1034,8 +1120,15 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
             await handler({ type: EventTypes.CHAT_INITIALIZED, chat, timestamp: Date.now() });
           }
           if (chat.lastMessage && this.claimMessageId(chat.lastMessage.id)) {
-            const events = await this.mapMessageToEvents(chat.lastMessage, chat);
-            for (const ev of events) await handler(ev);
+            const msgTs = Date.parse(chat.lastMessage.createdAt);
+            const isStalePaidPlaceholder =
+              chat.lastMessage.text?.trim() === '{{ITEM_PAID}}' &&
+              !Number.isNaN(msgTs) &&
+              Date.now() - msgTs > CATCH_UP_MAX_AGE_MS;
+            if (!isStalePaidPlaceholder) {
+              const events = await this.mapMessageToEvents(chat.lastMessage, chat);
+              for (const ev of events) await handler(ev);
+            }
           }
         }
 
@@ -1081,5 +1174,6 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
     this.wsClient?.close();
     this.wsClient = null;
     await this.http.close();
+    if (this.antibotManager) await this.antibotManager.close();
   }
 }

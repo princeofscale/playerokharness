@@ -57,7 +57,11 @@ export const GQL_QUERIES = {
       id status direction hasProblem createdAt completedAt
       user { id username role isOnline isBlocked }
       chat { id }
-      item { id slug name price rawPrice priority status }
+      item {
+        id slug name price rawPrice status
+        ... on MyItem { priority }
+        ... on ForeignItem { priority }
+      }
       testimonial { id status text rating createdAt creator { id username } }
     }
   }`,
@@ -72,15 +76,17 @@ export const GQL_QUERIES = {
 
   createItem: `mutation createItem($input: CreateItemInput!, $attachments: [Upload!]!) {
     createItem(input: $input, attachments: $attachments) {
-      id slug name description rawPrice price status priority sequence mayBePublished
+      id slug name description rawPrice price status
       user { id username }
+      ... on MyItem { priority sequence mayBePublished }
     }
   }`,
 
   updateItem: `mutation updateItem($input: UpdateItemInput!) {
     updateItem(input: $input) {
-      id slug name description rawPrice price status priority sequence mayBePublished
+      id slug name description rawPrice price status
       dataFields { id label type value hidden }
+      ... on MyItem { priority sequence mayBePublished }
     }
   }`,
 
@@ -90,13 +96,15 @@ export const GQL_QUERIES = {
 
   publishItem: `mutation publishItem($input: PublishItemInput!) {
     publishItem(input: $input) {
-      id slug name rawPrice price status priority sequence mayBePublished
+      id slug name rawPrice price status
+      ... on MyItem { priority sequence mayBePublished }
     }
   }`,
 
   increaseItemPriorityStatus: `mutation increaseItemPriorityStatus($input: PublishItemInput!) {
     increaseItemPriorityStatus(input: $input) {
-      id slug name rawPrice price status priority sequence
+      id slug name rawPrice price status
+      ... on MyItem { priority sequence }
     }
   }`,
 
@@ -127,7 +135,7 @@ export const GQL_QUERIES = {
         id text createdAt isRead
         user { id username }
         images { id url filename mime }
-        deal { id status direction user { id username } item { id slug name price rawPrice priority status } }
+        deal { id status direction user { id username } item { id slug name price rawPrice status ... on MyItem { priority } ... on ForeignItem { priority } } }
       }
     }
   }`,
@@ -137,7 +145,7 @@ export const GQL_QUERIES = {
       id text createdAt isRead
       user { id username }
       images { id url filename mime }
-      deal { id status direction user { id username } item { id slug name price rawPrice priority status } }
+      deal { id status direction user { id username } item { id slug name price rawPrice status ... on MyItem { priority } ... on ForeignItem { priority } } }
     }
   }`,
 } as const;

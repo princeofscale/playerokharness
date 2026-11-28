@@ -14,7 +14,12 @@ import {
   isProxyValid,
   isTgTokenValid,
   itemMatchesBinding,
+  normalizeAntibotMaxAttempts,
+  normalizeAntibotProviders,
+  normalizeBooleanFlag,
   normalizeCustomApiUrl,
+  parseBooleanFlag,
+  parseBoundedInt,
   parseItemRef,
   PluginManagerService,
   StorageService,
@@ -87,6 +92,36 @@ describe('@pkh/core utilities', () => {
     expect(isProxyValid('user:pass@192.168.1.10:8080')).toBe(true);
     expect(isProxyValid('999.1.1.1:80')).toBe(false);
     expect(normalizeCustomApiUrl('tg-proxy.demo.workers.dev/')).toBe('https://tg-proxy.demo.workers.dev');
+  });
+
+  it('нормализует antibot-конфиг без падения на мусоре', () => {
+    expect(
+      normalizeAntibotProviders([' Browser ', 'curl-cffi', 'browser', '', 'Future-Provider']),
+    ).toEqual(['browser', 'curl-cffi', 'future-provider']);
+    expect(normalizeAntibotProviders('browser, DIRECT ,browser')).toEqual(['browser', 'direct']);
+    expect(normalizeAntibotProviders(' , ')).toEqual([]);
+    expect(normalizeAntibotProviders(42)).toEqual([]);
+    expect(normalizeAntibotProviders(['browser', 7])).toEqual(['browser']);
+
+    // 0 — все провайдеры; 1..8 — точное число; мусор откатывается к 0.
+    expect(normalizeAntibotMaxAttempts('8')).toBe(8);
+    expect(normalizeAntibotMaxAttempts(0)).toBe(0);
+    expect(normalizeAntibotMaxAttempts(9)).toBe(0);
+    expect(normalizeAntibotMaxAttempts('много')).toBe(0);
+    expect(normalizeAntibotMaxAttempts(2.5)).toBe(0);
+    expect(normalizeAntibotMaxAttempts('3', 1)).toBe(3);
+
+    expect(parseBooleanFlag(' YES ')).toBe(true);
+    expect(parseBooleanFlag('off')).toBe(false);
+    expect(parseBooleanFlag(1)).toBe(true);
+    expect(parseBooleanFlag('maybe')).toBeUndefined();
+    expect(normalizeBooleanFlag(null, true)).toBe(true);
+    expect(normalizeBooleanFlag('no', true)).toBe(false);
+
+    expect(parseBoundedInt('65535', 0, 65535)).toBe(65535);
+    expect(parseBoundedInt(65536, 0, 65535)).toBeUndefined();
+    expect(parseBoundedInt('-1', 0, 65535)).toBeUndefined();
+    expect(parseBoundedInt('', 0, 65535)).toBeUndefined();
   });
 });
 

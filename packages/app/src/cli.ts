@@ -6,6 +6,7 @@ import pc from 'picocolors';
 import {
   BackupService,
   Context,
+  exportConfigJsonSchema,
   PluginManagerService,
   StorageService,
   VERSION,
@@ -250,6 +251,38 @@ const configCommand = defineCommand({
         }
       },
     }),
+    show: defineCommand({
+      meta: { name: 'show', description: 'Показать эффективную конфигурацию с источниками слоёв (--sources)' },
+      args: {
+        ...commonDataArgs,
+        sources: { type: 'boolean', description: 'Показать источник каждого параметра и блокировку env' },
+        json: { type: 'boolean', description: 'Вывести в JSON' },
+      },
+      run({ args }) {
+        const mgr = new YamlConfigManager(resolveDataDir(args['data-dir']), args.profile);
+        if (args.sources) {
+          const entries = mgr.getConfigProvenance();
+          if (args.json) {
+            console.log(JSON.stringify(entries, null, 2));
+            return;
+          }
+          for (const entry of entries) {
+            const lock = entry.lockedByEnv ? pc.yellow(` [locked:${entry.envVar}]`) : '';
+            const val = entry.sensitive && entry.value ? '***' : JSON.stringify(entry.value);
+            console.log(`${pc.cyan(entry.path)} = ${val}  ${pc.dim(`(${entry.source})`)}${lock}`);
+          }
+          return;
+        }
+        console.log(mgr.dumpCompiledYaml());
+      },
+    }),
+    'export-schema': defineCommand({
+      meta: { name: 'export-schema', description: 'Экспортировать JSON Schema конфигурации BotConfigSchema (Zod v4)' },
+      args: {},
+      run() {
+        console.log(JSON.stringify(exportConfigJsonSchema(), null, 2));
+      },
+    }),
   },
 });
 
@@ -408,6 +441,7 @@ const doctorCommand = defineCommand({
     const report = await buildDoctorReport(resolveDataDir(args['data-dir']), {
       pluginsDir: resolvePluginsDir(args['plugins-dir']),
       profile: args.profile?.trim() || undefined,
+      live: Boolean((args as { live?: boolean }).live),
     });
     if (args.json) {
       console.log(JSON.stringify(report, null, 2));
@@ -508,6 +542,31 @@ const mainCommand = defineCommand({
     migrate: migrateCommand,
     doctor: doctorCommand,
     'import-config': importConfigCommand,
+    dev: defineCommand({
+      meta: { name: 'dev', description: 'Инструменты разработчика (scrub-fixture)' },
+      subCommands: {
+        'scrub-fixture': defineCommand({
+          meta: { name: 'scrub-fixture', description: 'Обезличить JSON/HAR-фикстуру от токенов, cookie и PII' },
+          args: {
+            input: { type: 'positional', required: true, description: 'Путь к JSON файлу' },
+            output: { type: 'string', description: 'Куда сохранить (по умолчанию stdout)' },
+          },
+          run({ args }) {
+            const raw = fs.readFileSync(path.resolve(args.input), 'utf8');
+            const scrubbed = raw
+              .replace(/(golden_key|PHPSESSID|sessionid|__ddg[0-9a-z_]*|token|authorization|cookie)\s*[:=]\s*["']?[^"',;\s}]+/gi, '$1=[REDACTED]')
+              .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b/gi, '[EMAIL_REDACTED]')
+              .replace(/(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1[USER]:[PASS]@');
+            if (args.output) {
+              fs.writeFileSync(path.resolve(args.output), scrubbed, 'utf8');
+              console.log(`✅ Обезличенная фикстура сохранена: ${path.resolve(args.output)}`);
+            } else {
+              console.log(scrubbed);
+            }
+          },
+        }),
+      },
+    }),
   },
   async run({ args }) {
     if (args['dump-config']) {

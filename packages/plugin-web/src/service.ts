@@ -1,9 +1,6 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { createRequire } from 'node:module';
 import type { AddressInfo, Socket } from 'node:net';
-import path from 'node:path';
 import type { Logger } from 'cordis';
 import { type Context, Service, VERSION } from '@pkh/core';
 import { WebAdminController } from './admin-controller.js';
@@ -33,6 +30,7 @@ import {
   SSE_HEARTBEAT_MS,
   SseEventHub,
 } from './sse-hub.js';
+import { WEB_THEME_INIT } from './ui-theme.js';
 
 export {
   ACCESS_TOKEN_TTL_MS,
@@ -95,19 +93,7 @@ function parseRequestUrl(req: IncomingMessage, host: string, port: number): URL 
   }
 }
 
-let cachedMotionBundle: string | null = null;
-
-function loadMotionBundle(): string {
-  if (cachedMotionBundle !== null) return cachedMotionBundle;
-  try {
-    const req = createRequire(import.meta.url);
-    const pkgPath = req.resolve('motion/package.json');
-    cachedMotionBundle = fs.readFileSync(path.join(path.dirname(pkgPath), 'dist', 'motion.js'), 'utf8');
-  } catch {
-    cachedMotionBundle = '/* motion.dev bundle unavailable */\n';
-  }
-  return cachedMotionBundle;
-}
+const THEME_SCRIPT_SOURCE = `'sha256-${crypto.createHash('sha256').update(WEB_THEME_INIT).digest('base64')}'`;
 
 function applySecurityHeaders(res: ServerResponse, scriptNonce?: string): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -117,8 +103,8 @@ function applySecurityHeaders(res: ServerResponse, scriptNonce?: string): void {
   res.setHeader(
     'Content-Security-Policy',
     scriptNonce
-      ? `default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'self' 'nonce-${scriptNonce}'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types pkh-admin`
-      : "default-src 'none'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'",
+      ? `default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src ${THEME_SCRIPT_SOURCE} 'nonce-${scriptNonce}'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types 'none'`
+      : `default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src ${THEME_SCRIPT_SOURCE}; connect-src 'self'`,
   );
 }
 
@@ -343,19 +329,20 @@ export class WebDashboardService extends Service {
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const url = parseRequestUrl(req, this.host, this.boundPort ?? this.configuredPort);
-      const isAdminPage = req.method === 'GET' && url.pathname === '/admin';
-      const scriptNonce = isAdminPage ? crypto.randomBytes(16).toString('base64') : undefined;
+      const isInteractivePage =
+        req.method === 'GET' &&
+        (url.pathname === '/' ||
+          url.pathname === '/logs' ||
+          url.pathname === '/deals' ||
+          url.pathname === '/analytics' ||
+          url.pathname === '/admin' ||
+          url.pathname === '/queue');
+      const scriptNonce = isInteractivePage ? crypto.randomBytes(16).toString('base64') : undefined;
       applySecurityHeaders(res, scriptNonce);
 
       const isAdminPost = req.method === 'POST' && url.pathname.startsWith('/api/admin/');
       if (req.method !== 'GET' && !isAdminPost) {
         this.sendText(res, 405, 'Метод не поддерживается: используйте GET или POST /api/admin/*');
-        return;
-      }
-
-      if (url.pathname === '/assets/motion.js' && req.method === 'GET') {
-        res.setHeader('Cache-Control', 'public, max-age=86400');
-        this.send(res, 200, 'application/javascript; charset=utf-8', loadMotionBundle());
         return;
       }
 
@@ -409,7 +396,14 @@ export class WebDashboardService extends Service {
     const port = this.boundPort ?? this.configuredPort;
     switch (url.pathname) {
       case '/':
-        this.sendHtml(res, 200, renderOverview(await this.collector.buildOverview(this.host, port)));
+        this.sendHtml(
+          res,
+          200,
+          renderOverview(await this.collector.buildOverview(this.host, port), {
+            nonce: scriptNonce,
+            sseEpoch: this.sse.epoch,
+          }),
+        );
         return;
       case '/admin':
         this.sendHtml(res, 200, renderAdminPanel(this.admin.collectState(), scriptNonce ?? ''));
@@ -418,17 +412,47 @@ export class WebDashboardService extends Service {
         this.sendJson(res, 200, { ok: true, state: this.admin.collectState() });
         return;
       case '/analytics':
-        this.sendHtml(res, 200, renderAnalytics(this.collector.collectAnalytics()));
+        this.sendHtml(
+          res,
+          200,
+          renderAnalytics(this.collector.collectAnalytics(), {
+            nonce: scriptNonce,
+            sseEpoch: this.sse.epoch,
+          }),
+        );
         return;
       case '/deals':
         this.sendHtml(res, 200, renderDeals(this.collector.collectDeals()));
         return;
       case '/queue':
-        this.sendHtml(res, 200, renderQueue(this.collector.collectQueue()));
+        this.sendHtml(
+          res,
+          200,
+          renderQueue(this.collector.collectQueue(), {
+            csrfToken: this.admin.csrfToken,
+            nonce: scriptNonce ?? '',
+            sseEpoch: this.sse.epoch,
+          }),
+        );
         return;
-      case '/logs':
-        this.sendHtml(res, 200, renderLogs(this.collector.readLogLines()));
+      case '/logs': {
+        const order = url.searchParams.get('order') === 'asc' ? 'asc' : 'desc';
+        const q = url.searchParams.get('q') ?? '';
+        const level = url.searchParams.get('level') ?? '';
+        const module = url.searchParams.get('module') ?? '';
+        this.sendHtml(
+          res,
+          200,
+          renderLogs(this.collector.readLogLines(order, { q, level, module }), order, {
+            nonce: scriptNonce,
+            sseEpoch: this.sse.epoch,
+            q,
+            level,
+            module,
+          }),
+        );
         return;
+      }
       case '/metrics':
         this.send(
           res,

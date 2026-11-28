@@ -265,7 +265,6 @@ export function renderConnectionSettings(cfg: BotConfig, dryRun: boolean): Rende
     '',
     `Режим PlayerOK: <b>${dryRun ? 'DRY-RUN (Mock)' : 'GraphQL + WS'}</b>`,
     `Cookies PlayerOK: ${pl.cookies ? '✅ заданы' : '❌ не заданы'}`,
-    `User-Agent: <code>${escapeHtml((pl.user_agent || 'по умолчанию').slice(0, 48))}</code>`,
     `Прокси PlayerOK: <code>${pl.proxy ? maskProxy(pl.proxy) : 'нет'}</code>`,
     `Таймаут запросов: <b>${pl.requests_timeout}с</b>`,
     '',
@@ -277,7 +276,6 @@ export function renderConnectionSettings(cfg: BotConfig, dryRun: boolean): Rende
   const kb = new InlineKeyboard()
     .text('🍪 Cookies PlayerOK', 'fsm:conn:pl_cookies')
     .text('🌐 Прокси PlayerOK', 'fsm:conn:pl_proxy').row()
-    .text('🖥️ User-Agent', 'fsm:conn:pl_ua')
     .text(`⏱ Таймаут (${pl.requests_timeout}с)`, 'fsm:conn:pl_timeout').row()
     .text('☁️ TG API URL', 'fsm:conn:tg_api_url')
     .text('🌐 Прокси TG', 'fsm:conn:tg_proxy').row()

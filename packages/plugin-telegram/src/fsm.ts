@@ -24,7 +24,7 @@ export type PendingInput =
   | { kind: 'edit_withdrawal_interval' }
   | { kind: 'edit_withdrawal_sbp_phone'; bankId: string }
   | { kind: 'edit_withdrawal_usdt' }
-  | { kind: 'edit_conn'; field: 'pl_cookies' | 'pl_ua' | 'pl_proxy' | 'pl_timeout' | 'tg_proxy' | 'tg_api_url' | 'notif_chat_id' | 'tg_password' }
+  | { kind: 'edit_conn'; field: 'pl_cookies' | 'pl_proxy' | 'pl_timeout' | 'tg_proxy' | 'tg_api_url' | 'notif_chat_id' | 'tg_password' }
   | { kind: 'upload_plugin' }
   | { kind: 'auth_password' };
 

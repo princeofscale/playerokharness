@@ -285,7 +285,6 @@ export class TelegramFsmHandler {
         const val = text === '-' ? '' : text;
         const cfg = storage.updateConfig((c) => {
           if (pending.field === 'pl_cookies') c.playerok.api.cookies = val;
-          else if (pending.field === 'pl_ua') c.playerok.api.user_agent = val;
           else if (pending.field === 'pl_proxy') c.playerok.api.proxy = val;
           else if (pending.field === 'pl_timeout') {
             const t = Number.parseInt(val, 10);

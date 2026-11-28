@@ -1,3 +1,12 @@
+# Единственный обязательный секрет compose — токен веб-панели. Внутри контейнера
+# панель слушает 0.0.0.0 (иначе опубликованный на хосте порт до неё не доходит),
+# а не-loopback хост без токена падает на старте с WebDashboardSecurityError.
+#
+# Перед первым запуском создайте .env рядом с этим файлом (он уже в .gitignore):
+#   openssl rand -hex 24
+#   printf 'PKH_WEB_TOKEN=%s\n' '<значение из предыдущей команды>' > .env
+# Compose подхватывает .env автоматически; токен нужен и для /admin, и для дашборда.
+
 services:
   playerokharness:
     build:
@@ -7,18 +16,52 @@ services:
     container_name: pkh-bot
     restart: unless-stopped
     volumes:
+      # Каталог данных: settings.yaml, .credentials.yaml, bot_data, plugins.
+      # На Linux Docker создаёт отсутствующий ./data от root, и пользователь node
+      # (uid 1000) не сможет записать конфиг. Подготовьте каталог заранее:
+      #   mkdir -p data && sudo chown -R 1000:1000 data
+      # Docker Desktop на macOS/Windows выставляет владельца сам.
       - ./data:/data
     ports:
+      # Наружу — только loopback хоста: панель доступна с этой машины.
       - "127.0.0.1:8787:8787"
     environment:
       PKH_DATA_DIR: /data
       PKH_STORAGE_BACKEND: sqlite
       PKH_LOG_FORMAT: json
       PKH_WEB_ENABLED: "true"
+      # 0.0.0.0 обязателен: с 127.0.0.1 опубликованный порт до панели не доходит.
       PKH_WEB_HOST: "0.0.0.0"
       PKH_WEB_PORT: "8787"
-      # Задайте токен (обязателен при 0.0.0.0) и секреты через .credentials.yaml внутри ./data
-      # либо передайте через окружение контейнера:
-      # PKH_WEB_TOKEN: "change-me-strong-token"
-      # PKH_TELEGRAM_TOKEN: ""
-      # PKH_PLAYEROK_COOKIES: ""
+      # Без токена панель на 0.0.0.0 не стартует — см. шапку файла.
+      PKH_WEB_TOKEN: "${PKH_WEB_TOKEN:?Задайте PKH_WEB_TOKEN в .env рядом с docker-compose.yml}"
+      # Антибот DDoS-Guard: sidecar pokshield (python + curl_cffi) уже в образе,
+      # PKH_ANTIBOT_PYTHON задан в Dockerfile. Режимы: off | auto | always.
+      # PKH_ANTIBOT_ENABLED: "true"
+      # PKH_ANTIBOT_MODE: "auto"
+      # PKH_ANTIBOT_IMPERSONATE: "chrome"
+      # Порядок провайдеров (по умолчанию curl-cffi -> browser -> direct; browser
+      # в образе недоступен — Chrome не устанавливается).
+      # PKH_ANTIBOT_PROVIDERS: "curl-cffi,direct"
+      # Внешний решатель включается двумя переменными: enabled + url. Один адрес
+      # не добавляет провайдера в цепочку (flaresolverr.enabled по умолчанию false).
+      # Чтобы включить: поднимите профиль flaresolverr (см. сервис ниже) и добавьте
+      # в .env строки PKH_ANTIBOT_FLARESOLVERR_ENABLED=true и
+      # PKH_ANTIBOT_FLARESOLVERR_URL=http://flaresolverr:8191
+      PKH_ANTIBOT_FLARESOLVERR_ENABLED: "${PKH_ANTIBOT_FLARESOLVERR_ENABLED:-false}"
+      PKH_ANTIBOT_FLARESOLVERR_URL: "${PKH_ANTIBOT_FLARESOLVERR_URL:-}"
+
+  # Внешний решатель DDoS-Guard (семейство solver в цепочке antibot).
+  # Профиль выключен по умолчанию; включается вместе с двумя переменными бота
+  # (PKH_ANTIBOT_FLARESOLVERR_ENABLED=true, PKH_ANTIBOT_FLARESOLVERR_URL):
+  #   docker compose --profile flaresolverr up -d --build
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: pkh-flaresolverr
+    restart: unless-stopped
+    profiles: ["flaresolverr"]
+    environment:
+      LOG_LEVEL: info
+    ports:
+      # Только loopback хоста: сервис нужен контейнеру бота, не интернету.
+      - "127.0.0.1:8191:8191"

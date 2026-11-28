@@ -1,5 +1,7 @@
+import type { AntibotDiagnostics } from './antibot/manager.js';
 import type { ContractIssue } from './schemas.js';
 import type { TokenBucketStats } from './rate-limit.js';
+import type { WsConnectionState } from './ws-client.js';
 import type {
   AccountInfo,
   Chat,
@@ -128,6 +130,13 @@ export function emptyRequestStats(): RequestStats {
   };
 }
 
+export interface TransportDiagnostics {
+  wsState: WsConnectionState;
+  safeReadOnly: boolean;
+  driftEventsTotal: number;
+  antibot: AntibotDiagnostics | null;
+}
+
 export interface PlayerokTransport {
   readonly kind: 'mock' | 'graphql' | string;
 
@@ -163,6 +172,8 @@ export interface PlayerokTransport {
   removeTransaction(transactionId: string): Promise<Transaction>;
 
   subscribe(handler: PlayerokEventHandler): Promise<() => void>;
+  /** Optional hook to proactively refresh short-lived session cookies (`access` via `refresh`). */
+  refreshSession?(): Promise<boolean>;
   close(): Promise<void>;
 
   /**
@@ -178,4 +189,5 @@ export interface PlayerokTransport {
    * either omits it or reports `emptyRequestStats()`.
    */
   getRequestStats?(): RequestStats;
+  getDiagnostics?(): TransportDiagnostics;
 }

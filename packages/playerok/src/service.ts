@@ -40,6 +40,7 @@ import type {
   PlayerokTransport,
   RequestStats,
   RequestWithdrawalParams,
+  TransportDiagnostics,
   UpdateItemParams,
 } from './transport.js';
 
@@ -69,6 +70,24 @@ const SERIAL_EVENTS = new Set<keyof import('cordis').Events>([
   'playerok/new-deal',
   'playerok/item-paid',
 ]);
+
+/**
+ * Нормализация списка провайдеров antibot из конфигурации: trim, нижний регистр и
+ * дедупликация с сохранением порядка — порядок в списке задаёт приоритет цепочки.
+ * Неизвестные имена не отбрасываем: менеджер сам предупредит о них в логе, а тихая
+ * потеря провайдера из-за опечатки хуже, чем warn при старте.
+ */
+function normalizeAntibotProviders(value: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of value) {
+    const name = raw.trim().toLowerCase();
+    if (name === '' || seen.has(name)) continue;
+    seen.add(name);
+    result.push(name);
+  }
+  return result;
+}
 
 export class PlayerokService extends Service {
   static provide = 'playerok';
@@ -103,6 +122,15 @@ export class PlayerokService extends Service {
       safeInterval(
         ctx,
         async () => {
+          if (this.account) await this.transport.refreshSession?.();
+        },
+        5 * 60 * 1000,
+        'playerok:refreshSession',
+      );
+
+      safeInterval(
+        ctx,
+        async () => {
           if (this.account) await this.refreshAccount();
         },
         30 * 60 * 1000,
@@ -129,16 +157,74 @@ export class PlayerokService extends Service {
 
   private buildLiveTransport(): GraphQLPlayerokTransport {
     const apiCfg = this.ctx.storage.getConfig().playerok.api;
+    const antibotCfg = apiCfg.antibot;
+    const providers = normalizeAntibotProviders(antibotCfg.providers);
     return new GraphQLPlayerokTransport({
       cookies: apiCfg.cookies,
-      userAgent: apiCfg.user_agent || undefined,
       proxy: apiCfg.proxy || undefined,
       timeoutMs: apiCfg.requests_timeout * 1000,
+      logger: this.log,
+      onCookiesUpdated: (header, names) => {
+        this.persistUpdatedCookies(header, names);
+      },
+      // Контролируемый обход DDoS-Guard: тот же конфиг, что и у мастеров настройки
+      // (playerok.api.antibot). Прокси уходит в spawn, чтобы exit-IP sidecar
+      // совпадал с exit-IP браузера. Провайдеры и их настройки обязаны доезжать
+      // до менеджера целиком: иначе всё, что выбрано в мастере, живёт только в
+      // settings.yaml и в бою не применяется.
+      antibot: {
+        enabled: antibotCfg.enabled,
+        mode: antibotCfg.mode,
+        ...(providers.length > 0 ? { providers } : {}),
+        // 0 в конфиге — «пробовать всех провайдеров цепочки» (контракт адаптера).
+        ...(antibotCfg.max_attempts > 0 ? { maxAttempts: antibotCfg.max_attempts } : {}),
+        browser: {
+          enabled: antibotCfg.browser.enabled,
+          chromePath: antibotCfg.browser.chrome.trim() || undefined,
+        },
+        flaresolverr: {
+          enabled: antibotCfg.flaresolverr.enabled,
+          url: antibotCfg.flaresolverr.url.trim() || undefined,
+        },
+        pythonPath: antibotCfg.python || undefined,
+        impersonate: antibotCfg.impersonate || undefined,
+        proxy: apiCfg.proxy || null,
+        port: antibotCfg.port,
+        timeoutMs: apiCfg.requests_timeout * 1000,
+        logger: this.log,
+      },
     });
   }
 
   /**
-   * Rebuilds the live GraphQL transport after cookies/proxy/UA were updated in Telegram.
+   * Сохраняет автоматически обновлённые auth/clearance cookies (`access`, `refresh`, `token`, `cf_clearance`)
+   * в `.credentials.yaml`, чтобы сессия не сбрасывалась после перезапуска.
+   * Служебные `__ddg*` обновляются в памяти на каждом запросе, но сами по себе не инициируют запись на диск.
+   * Не перезаписывает диск, если cookies заданы через переменную окружения `PKH_PLAYEROK_COOKIES`.
+   */
+  private persistUpdatedCookies(header: string, names: string[]): void {
+    const trimmed = header.trim();
+    if (!trimmed) return;
+    if (process.env.PKH_PLAYEROK_COOKIES?.trim()) return;
+    const hasAuthCookie = names.some(
+      (n) => n === 'access' || n === 'refresh' || n === 'token' || n === 'cf_clearance',
+    );
+    if (!hasAuthCookie) return;
+    try {
+      const current = this.ctx.storage.getConfig().playerok.api.cookies.trim();
+      if (current === trimmed) return;
+      this.ctx.storage.updateConfig((cfg) => {
+        cfg.playerok.api.cookies = trimmed;
+      });
+    } catch (err) {
+      this.log.warn(
+        `Не удалось сохранить обновлённые cookies: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /**
+   * Rebuilds the live GraphQL transport after cookies/proxy were updated in Telegram.
    */
   public async reconfigureTransport(): Promise<void> {
     if (this.isDryRun || this.customTransport) return;
@@ -150,7 +236,7 @@ export class PlayerokService extends Service {
     this.transport = this.buildLiveTransport();
     if (wasListening) {
       // The old listener chain (WS + timers) died with the old transport; without this the bot
-      // silently stops receiving messages and deals after cookies/proxy/UA are changed.
+      // silently stops receiving messages and deals after cookies/proxy are changed.
       try {
         await this.startListening();
       } catch (err) {
@@ -336,6 +422,12 @@ export class PlayerokService extends Service {
     return event.deal.user?.username || this.getChatOtherUser(event.chat)?.username || null;
   }
 
+  private lastSendError: unknown = null;
+
+  public getLastSendError(): unknown {
+    return this.lastSendError;
+  }
+
   public async sendMessage(
     chatId: string,
     text: string | null | undefined,
@@ -347,6 +439,7 @@ export class PlayerokService extends Service {
     } = {},
   ): Promise<ChatMessage | null> {
     if (!text && (!options.images || options.images.length === 0)) return null;
+    this.lastSendError = null;
 
     const cfg = this.ctx.storage.getConfig().playerok;
     let finalText = text ?? null;
@@ -363,14 +456,17 @@ export class PlayerokService extends Service {
 
     for (let i = 0; i < attempts; i++) {
       try {
-        return await this.transport.sendMessage({
+        const res = await this.transport.sendMessage({
           chatId,
           text: finalText,
           images: options.images,
           markChatAsRead,
         });
+        this.lastSendError = null;
+        return res;
       } catch (err) {
         lastError = err;
+        this.lastSendError = err;
         // Permanent auth / anti-bot failures are not fixed by hammering the API again.
         if (err instanceof UnauthorizedError || err instanceof BotCheckDetectedError) break;
       }
@@ -533,6 +629,21 @@ export class PlayerokService extends Service {
    */
   public getRequestStats(): RequestStats {
     return this.transport.getRequestStats?.() ?? emptyRequestStats();
+  }
+
+  public getDiagnostics(): TransportDiagnostics {
+    return (
+      this.transport.getDiagnostics?.() ?? {
+        wsState: 'down',
+        safeReadOnly: false,
+        driftEventsTotal: 0,
+        antibot: null,
+      }
+    );
+  }
+
+  public isSafeReadOnly(): boolean {
+    return this.getDiagnostics().safeReadOnly;
   }
 }
 

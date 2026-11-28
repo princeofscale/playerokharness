@@ -7,6 +7,7 @@ import { Context, LogSinkService, PluginManagerService, StorageService } from '@
 import { MockPlayerokTransport, PlayerokService } from '@pkh/adapter';
 import {
   escapeHtml,
+  renderOverview,
   renderQueue,
   startOfLocalDay,
   WebDashboardService,
@@ -477,16 +478,27 @@ describe('@pkh/plugin-web', () => {
     }
   });
 
-  it('shows recent log lines on /logs when a log sink is mounted', async () => {
+  it('shows recent log lines on /logs newest first by default and supports ?order=asc', async () => {
     const harness = await bootDashboard('test-token', { logSink: true });
 
     try {
-      harness.ctx.logger('web-test').info('MARKER-LOG-LINE');
+      harness.ctx.logger('web-test').info('FIRST-LOG-LINE');
+      harness.ctx.logger('web-test').info('SECOND-LOG-LINE');
+
       const response = await fetch(authedUrl(harness, '/logs'));
       expect(response.status).toBe(200);
       const html = await response.text();
-      expect(html).toContain('MARKER-LOG-LINE');
+      expect(html).toContain('FIRST-LOG-LINE');
+      expect(html).toContain('SECOND-LOG-LINE');
       expect(html).toContain('Последние 200 строк');
+      expect(html).toContain('Актуальные сверху');
+      expect(html.indexOf('SECOND-LOG-LINE')).toBeLessThan(html.indexOf('FIRST-LOG-LINE'));
+
+      const ascResponse = await fetch(`${authedUrl(harness, '/logs')}&order=asc`);
+      expect(ascResponse.status).toBe(200);
+      const ascHtml = await ascResponse.text();
+      expect(ascHtml).toContain('Хронологический порядок');
+      expect(ascHtml.indexOf('FIRST-LOG-LINE')).toBeLessThan(ascHtml.indexOf('SECOND-LOG-LINE'));
     } finally {
       await harness.ctx.fiber.dispose();
     }
@@ -522,6 +534,44 @@ describe('@pkh/plugin-web', () => {
     expect(html).toContain('HTTP 503 &lt;b&gt;');
     expect(html).toContain('2026-11-25T09:00:00.000Z');
     expect(html).toContain('dead: 1');
+  });
+
+  it('renders the overview with formatted uptime, account card, boot status and widgets', () => {
+    const html = renderOverview({
+      version: '1.0.0',
+      uptimeSeconds: 3725,
+      host: '127.0.0.1',
+      port: 8787,
+      account: {
+        id: 'acc-1',
+        username: 'Aslxqwe',
+        email: 'seller@example.com',
+        role: 'USER',
+        isBlocked: false,
+      },
+      accountError: null,
+      cachedOrders: 12,
+      queue: { pending: 2, dead: 0, total: 5 },
+      plugins: { enabled: 2, total: 3 },
+      bootErrors: [],
+      widgets: [
+        {
+          pluginId: 'auto-bump',
+          id: 'bump-summary',
+          title: 'Автоподнятие',
+          summary: 'Поднято лотов: 4',
+          metrics: { Сегодня: 4 },
+        },
+      ],
+    });
+
+    expect(html).toContain('Работает штатно');
+    expect(html).toContain('1 ч 2 мин');
+    expect(html).toContain('AS');
+    expect(html).toContain('Aslxqwe');
+    expect(html).toContain('Модули инициализированы без сбоев');
+    expect(html).toContain('Автоподнятие');
+    expect(html).toContain('Поднято лотов: 4');
   });
 
   it('reads the access token from PKH_WEB_TOKEN when the config omits it', async () => {

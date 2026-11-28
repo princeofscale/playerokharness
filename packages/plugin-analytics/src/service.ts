@@ -9,9 +9,14 @@ import '@pkh/adapter';
 import {
   ANALYTICS_STORE_KEY,
   AnalyticsStoreSchema,
+  analyticsDayKey,
+  DAY_MS,
+  toMinorUnits,
   type AnalyticsBackfillResult,
   type AnalyticsConfig,
+  type AnalyticsFinancialReport,
   type AnalyticsPeriod,
+  type AnalyticsReconciliationResult,
   type AnalyticsSeriesPoint,
   type AnalyticsStatsOptions,
   type AnalyticsStatusKind,
@@ -21,8 +26,10 @@ import {
 } from './types.js';
 import { AnalyticsLedgerRepository, dealOrderRecord } from './ledger-repository.js';
 import { ProfitCalculator } from './profit-calculator.js';
+import { forecastStock, type StockForecastResult } from './stock-forecaster.js';
 
 export * from './types.js';
+export * from './stock-forecaster.js';
 export { AnalyticsLedgerRepository } from './ledger-repository.js';
 export { ProfitCalculator } from './profit-calculator.js';
 
@@ -81,7 +88,7 @@ export class AnalyticsService extends Service {
       ctx.effect(async () => {
         let disposed = false;
         await this.runSafely('бэкфилл при старте', () => this.backfill());
-        if (!disposed) {
+        if (!disposed && this.ctx.playerok.account) {
           await this.runSafely('бэкфилл транзакций при старте', () => this.backfillTransactions());
         }
         return () => {
@@ -103,9 +110,32 @@ export class AnalyticsService extends Service {
 
   public async recordNewDeal(deal: ItemDeal, now: Date = new Date()): Promise<boolean> {
     if (!deal?.id) return false;
-    return this.ledger.mutate(now, (store, seen, at) =>
-      this.ledger.applyOrder(store, seen, at, dealOrderRecord(deal)),
-    );
+    return this.ledger.mutate(now, (store, seen, at) => {
+      const added = this.ledger.applyOrder(store, seen, at, dealOrderRecord(deal));
+      if (added) {
+        const status = deal.status;
+        if (status === 'SENT' || status === 'CONFIRMED' || status === 'CONFIRMED_AUTOMATICALLY') {
+          const grossMinor = toMinorUnits(deal.item?.price ?? 0);
+          const dayKey = analyticsDayKey(deal.createdAt ? new Date(deal.createdAt) : at);
+          this.ledger.appendLedgerEntry(store, {
+            idempotencyKey: `${deal.id}:ORDER_CONFIRMED:1`,
+            orderId: deal.id,
+            entryType: 'ORDER_CONFIRMED',
+            grossMinor,
+            platformFeeMinor: 0,
+            boostCostMinor: 0,
+            withdrawFeeMinor: 0,
+            cogsMinor: 0,
+            netMinor: grossMinor,
+            itemId: deal.item?.id ?? null,
+            itemName: deal.item?.name ?? null,
+            createdAtMs: deal.createdAt ? Date.parse(deal.createdAt) || at.getTime() : at.getTime(),
+            dayKey,
+          });
+        }
+      }
+      return added;
+    });
   }
 
   public async recordStatus(
@@ -210,6 +240,110 @@ export class AnalyticsService extends Service {
 
   public getDailySeries(days = 30, now: Date = new Date()): AnalyticsSeriesPoint[] {
     return this.calculator.getDailySeries(this.ledger.readStore(), days, now);
+  }
+
+  public async reconcileWithCachedOrders(now: Date = new Date()): Promise<AnalyticsReconciliationResult> {
+    let orders: CachedOrders = {};
+    try {
+      orders = this.ctx.storage.getCachedOrders();
+    } catch {
+      return {
+        reconciled: 0,
+        driftCount: 0,
+        pendingCount: 0,
+        pendingGrossMinor: 0,
+        pendingEstNetMinor: 0,
+      };
+    }
+    return this.ledger.mutate(now, (store, _seen, at) =>
+      this.ledger.reconcileOrders(store, orders, at),
+    );
+  }
+
+  public getFinancialReport(options: AnalyticsStatsOptions): AnalyticsFinancialReport {
+    const store = this.ledger.readStore();
+    const entries = this.ledger.listLedgerEntries(store);
+    const rollups = this.ledger.listMonthlyRollups(store);
+    let orders: CachedOrders;
+    try {
+      orders = this.ctx.storage.getCachedOrders();
+    } catch {
+      orders = {};
+    }
+    let pendingCount = 0;
+    let pendingGrossMinor = 0;
+    for (const order of Object.values(orders)) {
+      if (!order?.id) continue;
+      if (
+        order.status === 'PAID' ||
+        order.status === 'DISPUTED' ||
+        order.status === 'DELIVERED' ||
+        order.status === 'PENDING'
+      ) {
+        pendingCount += 1;
+        pendingGrossMinor += toMinorUnits(Number.isFinite(order.price) ? order.price : 0);
+      }
+    }
+    return this.calculator.getFinancialReport(
+      store,
+      entries,
+      rollups,
+      { pendingCount, pendingGrossMinor, pendingEstNetMinor: pendingGrossMinor },
+      options,
+    );
+  }
+
+  public getStockForecasts(now: Date = new Date(), windowDays = 30): StockForecastResult[] {
+    const store = this.ledger.readStore();
+    let rules: ReturnType<typeof this.ctx.storage.getAutoDeliveries>;
+    try {
+      rules = this.ctx.storage.getAutoDeliveries();
+    } catch {
+      return [];
+    }
+    const dayKeys: string[] = [];
+    const todayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    for (let offset = windowDays - 1; offset >= 0; offset -= 1) {
+      dayKeys.push(analyticsDayKey(new Date(todayStart - offset * DAY_MS)));
+    }
+
+    const out: StockForecastResult[] = [];
+    for (const rule of rules) {
+      if (!rule.piece) continue;
+      const boundItems = rule.items ?? [];
+      const itemId = boundItems[0]?.id ?? rule.keyphrases?.[0] ?? 'rule';
+      const itemName = boundItems[0]?.name ?? rule.keyphrases?.[0] ?? 'Автовыдача';
+      const onHand = rule.goods?.length ?? 0;
+      const reservedInFlight = rule.reserved?.length ?? 0;
+      const quarantined = rule.quarantined?.length ?? 0;
+
+      const dailySales = dayKeys.map((dk) => {
+        const bucket = store.days[dk];
+        if (!bucket) return 0;
+        let qty = 0;
+        for (const bi of boundItems) {
+          qty += bucket.items[bi.id]?.qty ?? 0;
+        }
+        return qty;
+      });
+      // Active days mask: exclude leading/trailing zero-stock days only when current onHand === 0 and day had 0 sales
+      const activeDaysMask = dailySales.map((qty, idx) =>
+        !(onHand === 0 && idx === dailySales.length - 1 && qty === 0),
+      );
+
+      out.push(
+        forecastStock({
+          itemId,
+          itemName,
+          onHand,
+          reservedInFlight,
+          quarantined,
+          dailySales,
+          activeDaysMask,
+        }),
+      );
+    }
+    return out;
   }
 }
 

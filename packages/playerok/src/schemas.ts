@@ -140,6 +140,9 @@ export const itemNodeSchema = z.looseObject({
   priority: z.string().nullish(),
   status: z.string().nullish(),
   sequence: z.number().nullish(),
+  createdAt: z.string().nullish(),
+  updatedAt: z.string().nullish(),
+  statusExpirationDate: z.string().nullish(),
   mayBePublished: z.boolean().nullish(),
   user: userNodeSchema.nullish(),
   category: z

@@ -44,6 +44,17 @@ export interface MetricsView {
   sseClients: number;
   /** Minted, not yet consumed single-use dashboard tokens. */
   accessTokens: number;
+  /** Optional runtime antibot/transport telemetry. */
+  antibot?: {
+    cookieAgeSeconds: number;
+    singleflightSaved: number;
+    challengesTotal: number;
+  } | null;
+  wsState?: 'down' | 'polling_fallback' | 'ws_ok' | null;
+  driftEventsTotal?: number | null;
+  safeReadOnly?: boolean | null;
+  walFrames?: { log: number; checkpointed: number } | null;
+  reconciliationDriftTotal?: number | null;
 }
 
 /** Exposition format version written by this module. */
@@ -155,6 +166,68 @@ export function renderPrometheusMetrics(view: MetricsView): string {
       { value: view.accessTokens },
     ]),
   );
+
+  if (view.antibot) {
+    lines.push(
+      ...gaugeFamily('pkh_antibot_cookie_age_seconds', 'Age of cached antibot cookies in seconds.', [
+        { value: view.antibot.cookieAgeSeconds },
+      ]),
+      ...gaugeFamily(
+        'pkh_antibot_singleflight_saved_total',
+        'Concurrent warmup calls deduplicated via singleflight.',
+        [{ value: view.antibot.singleflightSaved }],
+      ),
+      ...gaugeFamily('pkh_antibot_challenges_total', 'Antibot challenge detections observed.', [
+        { value: view.antibot.challengesTotal },
+      ]),
+    );
+  }
+
+  if (view.wsState) {
+    const stateNum = view.wsState === 'ws_ok' ? 2 : view.wsState === 'polling_fallback' ? 1 : 0;
+    lines.push(
+      ...gaugeFamily(
+        'pkh_ws_connection_state',
+        'WebSocket state (0=down, 1=polling_fallback, 2=ws_ok).',
+        [{ value: stateNum }],
+      ),
+    );
+  }
+
+  if (typeof view.driftEventsTotal === 'number') {
+    lines.push(
+      ...gaugeFamily('pkh_graphql_drift_events_total', 'Detected GraphQL contract drift events.', [
+        { value: view.driftEventsTotal },
+      ]),
+    );
+  }
+
+  if (typeof view.safeReadOnly === 'boolean') {
+    lines.push(
+      ...gaugeFamily('pkh_graphql_safe_readonly', '1 when critical mutations are paused due to contract drift.', [
+        { value: view.safeReadOnly ? 1 : 0 },
+      ]),
+    );
+  }
+
+  if (view.walFrames) {
+    lines.push(
+      ...gaugeFamily('pkh_sqlite_wal_frames', 'SQLite WAL frame counts by state.', [
+        { labels: '{state="log"}', value: view.walFrames.log },
+        { labels: '{state="checkpointed"}', value: view.walFrames.checkpointed },
+      ]),
+    );
+  }
+
+  if (typeof view.reconciliationDriftTotal === 'number') {
+    lines.push(
+      ...gaugeFamily(
+        'pkh_analytics_reconciliation_drift_total',
+        'Mismatches detected between cached_orders and append-only ledger.',
+        [{ value: view.reconciliationDriftTotal }],
+      ),
+    );
+  }
 
   return `${lines.join('\n')}\n`;
 }

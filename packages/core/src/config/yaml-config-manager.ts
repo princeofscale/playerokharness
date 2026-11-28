@@ -13,6 +13,14 @@ import {
   type CredentialsConfig,
 } from './credentials-store.js';
 import { deepMergePlain, ProfilePatchLoader } from './profile-loader.js';
+import { PKH_CONFIG_FIELD_META, PKH_ENV_VAR_PATH_MAP } from './config-schema-meta.js';
+import {
+  ANTIBOT_MAX_ATTEMPTS_LIMIT,
+  isAntibotMode,
+  normalizeAntibotProviders,
+  parseBooleanFlag,
+  parseBoundedInt,
+} from '../utils/validators.js';
 
 export const SETTINGS_YAML_FILENAME = 'settings.yaml';
 export const LEGACY_CONFIG_JSON_RELATIVE = 'bot_settings/config.json';
@@ -28,7 +36,6 @@ export function stripSecretsFromConfig(cfg: BotConfig): BotConfig {
   clean.telegram.bot.password = '';
   clean.playerok.api.cookies = '';
   clean.playerok.api.proxy = '';
-  clean.playerok.api.user_agent = '';
   clean.web.token = '';
   return clean;
 }
@@ -55,7 +62,6 @@ export function extractCredentialsFromConfig(
     playerok: {
       cookies: keepIfNotEnv(cfg.playerok.api.cookies, env.PKH_PLAYEROK_COOKIES),
       proxy: keepIfNotEnv(cfg.playerok.api.proxy, env.PKH_PLAYEROK_PROXY),
-      user_agent: keepIfNotEnv(cfg.playerok.api.user_agent, env.PKH_PLAYEROK_USER_AGENT),
     },
     web: {
       token: keepIfNotEnv(cfg.web.token, env.PKH_WEB_TOKEN),
@@ -80,13 +86,60 @@ export function stripEnvOwnedFromConfig(
   if (env.PKH_PLAYEROK_PROXY && next.playerok.api.proxy === env.PKH_PLAYEROK_PROXY) {
     next.playerok.api.proxy = '';
   }
-  if (env.PKH_PLAYEROK_USER_AGENT && next.playerok.api.user_agent === env.PKH_PLAYEROK_USER_AGENT) {
-    next.playerok.api.user_agent = '';
-  }
   if (env.PKH_WEB_TOKEN && next.web.token === env.PKH_WEB_TOKEN) {
     next.web.token = '';
   }
   return next;
+}
+
+export type ConfigSourceLayer = 'default' | 'settings.yaml' | 'profile' | '.credentials.yaml' | 'env';
+
+export interface ConfigProvenanceEntry {
+  path: string;
+  value: unknown;
+  source: ConfigSourceLayer;
+  lockedByEnv: boolean;
+  envVar?: string;
+  sensitive: boolean;
+  hotReload: boolean;
+}
+
+function getNestedValue(obj: unknown, dotPath: string): unknown {
+  let cur = obj;
+  for (const seg of dotPath.split('.')) {
+    if (!cur || typeof cur !== 'object' || !(seg in (cur as Record<string, unknown>))) {
+      return undefined;
+    }
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
+function setNestedValue(obj: Record<string, unknown>, dotPath: string, value: unknown): void {
+  const parts = dotPath.split('.');
+  let cur: Record<string, unknown> = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i];
+    if (!cur[key] || typeof cur[key] !== 'object') cur[key] = {};
+    cur = cur[key] as Record<string, unknown>;
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+function collectLeafPaths(obj: unknown, prefix = ''): string[] {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return prefix ? [prefix] : [];
+  }
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    const next = prefix ? `${prefix}.${k}` : k;
+    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+      out.push(...collectLeafPaths(v, next));
+    } else {
+      out.push(next);
+    }
+  }
+  return out;
 }
 
 export interface ConfigValidationReport {
@@ -253,6 +306,10 @@ export class YamlConfigManager {
     if (redacted.telegram.bot.password) redacted.telegram.bot.password = '[REDACTED]';
     if (redacted.playerok.api.cookies) redacted.playerok.api.cookies = '[REDACTED]';
     if (redacted.web.token) redacted.web.token = '[REDACTED]';
+    // Прокси живут в .credentials.yaml и часто содержат «user:pass@host:port»:
+    // без редактирования дамп утекал бы в логи/баг-репорты вместе с паролем.
+    if (redacted.telegram.api.proxy) redacted.telegram.api.proxy = '[REDACTED]';
+    if (redacted.playerok.api.proxy) redacted.playerok.api.proxy = '[REDACTED]';
 
     const meta = [
       `# Compiled PlayerOK Harness configuration`,
@@ -313,7 +370,9 @@ export class YamlConfigManager {
 
     if (this.credentials.exists()) {
       try {
-        this.credentials.load();
+        // loadStrict(), а не load(): последний глотает ошибки и всегда успешен,
+        // из-за чего повреждённый файл секретов раньше проходил валидацию молча.
+        this.credentials.loadStrict();
       } catch (err) {
         errors.push(
           `Ошибка чтения .credentials.yaml: ${err instanceof Error ? err.message : String(err)}`,
@@ -398,41 +457,65 @@ export class YamlConfigManager {
     if (creds.telegram.proxy) next.telegram.api.proxy = creds.telegram.proxy;
     if (creds.playerok.cookies) next.playerok.api.cookies = creds.playerok.cookies;
     if (creds.playerok.proxy) next.playerok.api.proxy = creds.playerok.proxy;
-    if (creds.playerok.user_agent) next.playerok.api.user_agent = creds.playerok.user_agent;
     if (creds.web.token) next.web.token = creds.web.token;
     return next;
   }
 
   public applyEnvOverrides(config: BotConfig, env: NodeJS.ProcessEnv = process.env): BotConfig {
-    const isTruthy = (v: string | undefined): boolean | undefined => {
-      if (!v) return undefined;
-      const n = v.trim().toLowerCase();
-      if (['1', 'true', 'yes', 'on'].includes(n)) return true;
-      if (['0', 'false', 'no', 'off'].includes(n)) return false;
-      return undefined;
-    };
-
     const next = structuredClone(config);
-    const tgEnabled = isTruthy(env.PKH_TELEGRAM_ENABLED);
+
+    const tgEnabled = parseBooleanFlag(env.PKH_TELEGRAM_ENABLED);
     if (tgEnabled !== undefined) next.telegram.enabled = tgEnabled;
     if (env.PKH_TELEGRAM_TOKEN) next.telegram.api.token = env.PKH_TELEGRAM_TOKEN;
     if (env.PKH_TELEGRAM_API_URL) next.telegram.api.custom_api_url = env.PKH_TELEGRAM_API_URL;
     if (env.PKH_TELEGRAM_PROXY) next.telegram.api.proxy = env.PKH_TELEGRAM_PROXY;
     if (env.PKH_PLAYEROK_COOKIES) next.playerok.api.cookies = env.PKH_PLAYEROK_COOKIES;
     if (env.PKH_PLAYEROK_PROXY) next.playerok.api.proxy = env.PKH_PLAYEROK_PROXY;
-    if (env.PKH_PLAYEROK_USER_AGENT) next.playerok.api.user_agent = env.PKH_PLAYEROK_USER_AGENT;
 
-    const webEnabled = isTruthy(env.PKH_WEB_ENABLED);
+    // Антибот-обход (curl_cffi sidecar): контейнер/CI может переопределять без правки settings.yaml.
+    const antibotEnabled = parseBooleanFlag(env.PKH_ANTIBOT_ENABLED);
+    if (antibotEnabled !== undefined) next.playerok.api.antibot.enabled = antibotEnabled;
+    if (env.PKH_ANTIBOT_MODE) {
+      // Валидный режим применяем, мусор — игнорируем: опечатка в env не должна молча
+      // перетирать mode из settings.yaml (раньше «bogus» подменял его на auto).
+      const mode = env.PKH_ANTIBOT_MODE.trim().toLowerCase();
+      if (isAntibotMode(mode)) next.playerok.api.antibot.mode = mode;
+    }
+    if (env.PKH_ANTIBOT_PYTHON) next.playerok.api.antibot.python = env.PKH_ANTIBOT_PYTHON;
+    if (env.PKH_ANTIBOT_IMPERSONATE) {
+      next.playerok.api.antibot.impersonate = env.PKH_ANTIBOT_IMPERSONATE;
+    }
+    // Порт проверяем по контракту схемы (0..65535): раньше «70000» проходил как
+    // целое и попадал в конфиг в обход валидации.
+    const antibotPort = parseBoundedInt(env.PKH_ANTIBOT_PORT, 0, 65535);
+    if (antibotPort !== undefined) next.playerok.api.antibot.port = antibotPort;
+    if (env.PKH_ANTIBOT_PROVIDERS) {
+      const providers = normalizeAntibotProviders(env.PKH_ANTIBOT_PROVIDERS);
+      // Пустой список ничего не переопределяет: иначе «PKH_ANTIBOT_PROVIDERS=,»
+      // незаметно сбрасывал бы настроенный порядок в дефолтную цепочку.
+      if (providers.length > 0) next.playerok.api.antibot.providers = providers;
+    }
+    const antibotMaxAttempts = parseBoundedInt(env.PKH_ANTIBOT_MAX_ATTEMPTS, 0, ANTIBOT_MAX_ATTEMPTS_LIMIT);
+    if (antibotMaxAttempts !== undefined) next.playerok.api.antibot.max_attempts = antibotMaxAttempts;
+    const browserEnabled = parseBooleanFlag(env.PKH_ANTIBOT_BROWSER_ENABLED);
+    if (browserEnabled !== undefined) next.playerok.api.antibot.browser.enabled = browserEnabled;
+    if (env.PKH_ANTIBOT_CHROME) next.playerok.api.antibot.browser.chrome = env.PKH_ANTIBOT_CHROME;
+    const flaresolverrEnabled = parseBooleanFlag(env.PKH_ANTIBOT_FLARESOLVERR_ENABLED);
+    if (flaresolverrEnabled !== undefined) next.playerok.api.antibot.flaresolverr.enabled = flaresolverrEnabled;
+    if (env.PKH_ANTIBOT_FLARESOLVERR_URL) {
+      next.playerok.api.antibot.flaresolverr.url = env.PKH_ANTIBOT_FLARESOLVERR_URL;
+    }
+
+    const webEnabled = parseBooleanFlag(env.PKH_WEB_ENABLED);
     if (webEnabled !== undefined) next.web.enabled = webEnabled;
     if (env.PKH_WEB_HOST) next.web.host = env.PKH_WEB_HOST;
-    if (env.PKH_WEB_PORT && Number.isInteger(Number(env.PKH_WEB_PORT))) {
-      next.web.port = Number(env.PKH_WEB_PORT);
-    }
+    const webPort = parseBoundedInt(env.PKH_WEB_PORT, 0, 65535);
+    if (webPort !== undefined) next.web.port = webPort;
     if (env.PKH_WEB_TOKEN) next.web.token = env.PKH_WEB_TOKEN;
-    const webSecure = isTruthy(env.PKH_WEB_SECURE_COOKIE);
+    const webSecure = parseBooleanFlag(env.PKH_WEB_SECURE_COOKIE);
     if (webSecure !== undefined) next.web.secure_cookie = webSecure;
 
-    const strictInt = isTruthy(env.PKH_PLUGINS_STRICT_INTEGRITY);
+    const strictInt = parseBooleanFlag(env.PKH_PLUGINS_STRICT_INTEGRITY);
     if (strictInt !== undefined) next.plugins.strict_integrity = strictInt;
     if (env.PKH_LOG_FORMAT === 'json' || env.PKH_LOG_FORMAT === 'text') {
       next.logs.format = env.PKH_LOG_FORMAT;
@@ -441,6 +524,132 @@ export class YamlConfigManager {
       next.storage.backend = env.PKH_STORAGE_BACKEND;
     }
     return next;
+  }
+
+  /**
+   * Computes layer provenance (`default` | `settings.yaml` | `profile` | `.credentials.yaml` | `env`),
+   * env-lock state, and metadata flags for every scalar/array setting path.
+   */
+  public getConfigProvenance(env: NodeJS.ProcessEnv = process.env): ConfigProvenanceEntry[] {
+    let structuralRaw: Record<string, unknown> = {};
+    if (fs.existsSync(this.settingsPath)) {
+      try {
+        const parsed = YAML.parse(fs.readFileSync(this.settingsPath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          structuralRaw = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // ignore invalid YAML here; validate() surfaces errors
+      }
+    }
+    const profileRaw = this.activeProfile ? this.profiles.loadPatch(this.activeProfile) : {};
+    const creds = this.credentials.load();
+    const effectiveNoEnv = this.load({ includeEnv: false });
+    const effective = this.applyEnvOverrides(effectiveNoEnv, env);
+    const paths = Array.from(
+      new Set([...collectLeafPaths(effective), ...Object.keys(PKH_CONFIG_FIELD_META)]),
+    ).sort();
+
+    return paths.map((dotPath) => {
+      const meta = PKH_CONFIG_FIELD_META[dotPath];
+      const envVar = PKH_ENV_VAR_PATH_MAP[dotPath];
+      const sensitive = Boolean(meta?.sensitive);
+      const hotReload = Boolean(meta?.hotReload);
+      let source: ConfigSourceLayer = 'default';
+
+      if (
+        getNestedValue(structuralRaw, dotPath) !== undefined &&
+        JSON.stringify(getNestedValue(structuralRaw, dotPath)) !==
+          JSON.stringify(getNestedValue(DEFAULT_CONFIG, dotPath))
+      ) {
+        source = 'settings.yaml';
+      }
+      if (this.activeProfile && getNestedValue(profileRaw, dotPath) !== undefined) {
+        source = 'profile';
+      }
+      const credVal = getNestedValue(
+        {
+          telegram: { api: { token: creds.telegram.token, proxy: creds.telegram.proxy }, bot: { password: creds.telegram.password } },
+          playerok: { api: { cookies: creds.playerok.cookies, proxy: creds.playerok.proxy } },
+          web: { token: creds.web.token },
+        },
+        dotPath,
+      );
+      if (typeof credVal === 'string' && credVal.length > 0) {
+        source = '.credentials.yaml';
+      }
+
+      let lockedByEnv = false;
+      if (envVar && env[envVar] !== undefined && String(env[envVar]).trim().length > 0) {
+        // Verify env var is actually honored (not ignored like bogus antibot mode/int)
+        const probe = structuredClone(effectiveNoEnv) as Record<string, unknown>;
+        const curVal = getNestedValue(probe, dotPath);
+        const sentinel =
+          typeof curVal === 'boolean'
+            ? !curVal
+            : typeof curVal === 'number'
+              ? curVal + 1
+              : Array.isArray(curVal)
+                ? ['__probe__']
+                : '__probe_sentinel__';
+        setNestedValue(probe, dotPath, sentinel);
+        const applied = this.applyEnvOverrides(probe as BotConfig, env);
+        if (JSON.stringify(getNestedValue(applied, dotPath)) !== JSON.stringify(sentinel)) {
+          lockedByEnv = true;
+          source = 'env';
+        }
+      }
+
+      const rawVal = getNestedValue(effective, dotPath);
+      const maskedVal =
+        sensitive && typeof rawVal === 'string' && rawVal.length > 0 ? '***' : rawVal;
+
+      return {
+        path: dotPath,
+        value: maskedVal,
+        source,
+        lockedByEnv,
+        ...(envVar ? { envVar } : {}),
+        sensitive,
+        hotReload,
+      };
+    });
+  }
+
+  /**
+   * Writes only the minimal diff between `nextConfig` and the base `settings.yaml`
+   * into `profiles/<activeProfile>/pkh.patch.yaml` (secrets stripped to `.credentials.yaml`).
+   */
+  public saveProfilePatchDiff(nextConfig: BotConfig): Record<string, unknown> {
+    if (!this.activeProfile) {
+      throw new Error('Активный профиль не задан — нечего записывать в pkh.patch.yaml');
+    }
+    const validated = BotConfigSchema.parse(nextConfig);
+    const extracted = extractCredentialsFromConfig(validated);
+    if (this.credentials.hasAnySecret(extracted) || this.credentials.exists()) {
+      this.credentials.save(extracted);
+    }
+
+    const baseMgr = new YamlConfigManager(this.baseDir);
+    const baseClean = stripSecretsFromConfig(baseMgr.load({ includeEnv: false }));
+    const nextClean = stripSecretsFromConfig(validated);
+
+    const diffTree = (baseObj: unknown, nextObj: unknown): unknown => {
+      if (nextObj === null || typeof nextObj !== 'object' || Array.isArray(nextObj)) {
+        return JSON.stringify(baseObj) === JSON.stringify(nextObj) ? undefined : structuredClone(nextObj);
+      }
+      const b = baseObj && typeof baseObj === 'object' && !Array.isArray(baseObj) ? (baseObj as Record<string, unknown>) : {};
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(nextObj as Record<string, unknown>)) {
+        const sub = diffTree(b[k], v);
+        if (sub !== undefined) out[k] = sub;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+
+    const patch = (diffTree(baseClean, nextClean) as Record<string, unknown> | undefined) ?? {};
+    this.profiles.savePatch(this.activeProfile, patch);
+    return patch;
   }
 
   /** Helper for tests/setup to build an empty credentials object. */

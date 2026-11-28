@@ -20,9 +20,8 @@ export const CredentialsSchema = z.object({
     .object({
       cookies: z.string().default(''),
       proxy: z.string().default(''),
-      user_agent: z.string().default(''),
     })
-    .default({ cookies: '', proxy: '', user_agent: '' }),
+    .default({ cookies: '', proxy: '' }),
   web: z
     .object({
       token: z.string().default(''),
@@ -36,7 +35,7 @@ export function emptyCredentials(): CredentialsConfig {
   return {
     version: 1,
     telegram: { token: '', password: '', proxy: '' },
-    playerok: { cookies: '', proxy: '', user_agent: '' },
+    playerok: { cookies: '', proxy: '' },
     web: { token: '' },
   };
 }
@@ -52,14 +51,24 @@ export function writeTextAtomic(filePath: string, content: string, mode = 0o600)
     dir,
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
   );
-  const fd = fs.openSync(tmpPath, 'w', mode);
   try {
-    fs.writeFileSync(fd, content, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    const fd = fs.openSync(tmpPath, 'w', mode);
+    try {
+      fs.writeFileSync(fd, content, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    // Иначе при ENOSPC/EACCES в каталоге остаётся сирота .<name>.<pid>.<hex>.tmp.
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // временный файл мог не успеть создаться — нечего удалять
+    }
+    throw err;
   }
-  fs.renameSync(tmpPath, filePath);
 }
 
 /**
@@ -77,19 +86,29 @@ export class CredentialsStore {
     return fs.existsSync(this.filePath);
   }
 
-  public load(): CredentialsConfig {
+  /**
+   * Строгая загрузка: любая проблема (битый YAML, не та структура, чужое поле)
+   * -> исключение. Нужна `YamlConfigManager.validate()`, иначе повреждённый
+   * файл секретов молча превращается в пустой (load() ниже глотает ошибку).
+   */
+  public loadStrict(): CredentialsConfig {
     if (!fs.existsSync(this.filePath)) {
       return emptyCredentials();
     }
+    const raw = fs.readFileSync(this.filePath, 'utf8');
+    const parsed = YAML.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('ожидается YAML-объект с секциями telegram/playerok/web');
+    }
+    return CredentialsSchema.parse(parsed);
+  }
+
+  public load(): CredentialsConfig {
     try {
-      const raw = fs.readFileSync(this.filePath, 'utf8');
-      const parsed = YAML.parse(raw);
-      if (!parsed || typeof parsed !== 'object') {
-        return emptyCredentials();
-      }
-      const checked = CredentialsSchema.safeParse(parsed);
-      return checked.success ? checked.data : emptyCredentials();
+      return this.loadStrict();
     } catch {
+      // Секреты не должны ронять запуск: битый файл трактуем как пустой,
+      // а диагностику отдаёт validate()/loadStrict().
       return emptyCredentials();
     }
   }
@@ -113,7 +132,6 @@ export class CredentialsStore {
         creds.telegram.proxy ||
         creds.playerok.cookies ||
         creds.playerok.proxy ||
-        creds.playerok.user_agent ||
         creds.web.token,
     );
   }

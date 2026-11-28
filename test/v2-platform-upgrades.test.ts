@@ -202,7 +202,7 @@ describe('SchedulerService (croner), BackupService, ConfigWatcher, Pino JSON & C
 });
 
 describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard', () => {
-  it('serves /admin with CSP nonce + Trusted Types + dialog/popover and enforces CSRF on mutations', async () => {
+  it('serves /admin with CSP nonce, Trusted Types and native dialog and enforces CSRF on mutations', async () => {
     const dir = makeTempDir();
     const ctx = new Context();
     await ctx.use(StorageService, { baseDir: dir });
@@ -220,7 +220,7 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
     const postRoot = await fetch(`${baseUrl}/?token=adm-tok`, { method: 'POST' });
     expect(postRoot.status).toBe(405);
 
-    // /admin returns modern HTML with CSP nonce + Trusted Types + <dialog> + popover="manual"
+    // /admin keeps nonce, Trusted Types, native confirmation and inline feedback.
     const adminResp = await fetch(`${baseUrl}/admin?token=adm-tok`);
     expect(adminResp.status).toBe(200);
     const csp = adminResp.headers.get('content-security-policy') ?? '';
@@ -228,7 +228,9 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
     expect(csp).toContain('nonce-');
     const adminHtml = await adminResp.text();
     expect(adminHtml).toContain('<dialog id="confirm-dialog"');
-    expect(adminHtml).toContain("setAttribute('popover', 'manual')");
+    expect(adminHtml).toContain('role="status"');
+    expect(adminHtml).toContain('aria-current="page"');
+    expect(adminHtml).not.toMatch(/<script[^>]*\bsrc=/);
 
     // POST /api/admin/* without CSRF is rejected with 403
     const noCsrf = await fetch(`${baseUrl}/api/admin/blacklist/add?token=adm-tok`, {
@@ -264,11 +266,7 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
     expect(addRule.status).toBe(200);
     expect(ctx.storage.getAutoDeliveries()[0]?.goods).toEqual(['K1', 'K2']);
 
-    // /assets/motion.js serves local motion.dev bundle
-    const motionResp = await fetch(`${baseUrl}/assets/motion.js`);
-    expect(motionResp.status).toBe(200);
-    expect(motionResp.headers.get('content-type')).toContain('javascript');
-    expect((await motionResp.text()).length).toBeGreaterThan(5000);
+    expect((await fetch(`${baseUrl}/assets/motion.js?token=adm-tok`)).status).toBe(404);
 
     // telegram_enabled toggle works cleanly from Web Admin Panel
     expect(ctx.storage.getConfig().telegram.enabled).toBe(true);
@@ -283,7 +281,7 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
     await ctx.fiber.dispose();
   });
 
-  it('supports Web Setup Studio with motion.dev, cookie tester endpoints, and optional Telegram mode', async () => {
+  it('supports the lightweight web setup, connection tests and optional Telegram mode', async () => {
     const dir = makeTempDir();
 
     // Unit-level cookie inspector, Cookie-Editor formats & cURL extraction
@@ -306,7 +304,9 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
     );
     expect(curlNorm.format).toBe('curl');
     expect(curlNorm.cookies).toBe('token=curl_tok; __ddg5_=curl_ddg');
-    expect(curlNorm.userAgent).toBe('Mozilla/5.0 TestChrome');
+    // UA из cURL больше не извлекается: его нельзя задать нигде, кроме внутренней
+    // константы DEFAULT_PLAYEROK_USER_AGENT в @pkh/adapter.
+    expect(curlNorm).not.toHaveProperty('userAgent');
 
     const summary = inspectCookieString('token=abc123; cf_clearance=xyz; __ddg1_=def; theme=dark');
     expect(summary.hasToken).toBe(true);
@@ -329,15 +329,11 @@ describe('Web Admin Panel (/admin, /api/admin/*, CSRF, CSP) & Telegram /wizard',
       const pageResp = await fetch(baseUrl);
       expect(pageResp.status).toBe(200);
       const html = await pageResp.text();
-      expect(html).toContain('/assets/motion.js');
+      expect(html).not.toContain('/assets/motion.js');
       expect(html).toContain('name="controlMode" value="web"');
       expect(html).toContain('id="test-cookies-btn"');
       expect(html).toContain('/api/test-telegram');
       expect(html).toContain('<details');
-
-      const motionResp = await fetch(`${baseUrl}/assets/motion.js`);
-      expect(motionResp.status).toBe(200);
-      expect((await motionResp.text()).length).toBeGreaterThan(5000);
 
       // CSRF protection on live test endpoints
       const noCsrfCookies = await fetch(`${baseUrl}/api/test-cookies`, {

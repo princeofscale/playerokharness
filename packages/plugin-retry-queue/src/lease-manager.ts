@@ -61,6 +61,7 @@ export class RetryLeaseManager {
       target.status = 'processing';
       target.claimedAt = now.toISOString();
       target.claimedBy = this.cfg.workerId;
+      target.leaseEpoch = (target.leaseEpoch ?? 0) + 1;
       this.storage.set<RetryQueueStore>(RETRY_QUEUE_STORE_KEY, store);
 
       outcome = { task: structuredClone(target), reclaimedLease, previousClaimedBy };
@@ -69,26 +70,40 @@ export class RetryLeaseManager {
     return outcome;
   }
 
-  public async renewLease(taskId: string): Promise<void> {
+  public async renewLease(taskId: string, expectedEpoch?: number): Promise<boolean> {
+    let renewed = false;
     try {
       await this.storage.runExclusive(RETRY_QUEUE_STORE_KEY, () => {
         const store = this.storage.get<RetryQueueStore>(RETRY_QUEUE_STORE_KEY);
         const target = store.tasks.find((t) => t.id === taskId);
-        if (!target || target.status !== 'processing' || target.claimedBy !== this.cfg.workerId) {
+        if (
+          !target ||
+          target.status !== 'processing' ||
+          target.claimedBy !== this.cfg.workerId ||
+          (expectedEpoch !== undefined && (target.leaseEpoch ?? 0) !== expectedEpoch)
+        ) {
           return;
         }
         target.claimedAt = new Date().toISOString();
         this.storage.set<RetryQueueStore>(RETRY_QUEUE_STORE_KEY, store);
+        renewed = true;
       });
     } catch (err) {
       this.cfg.onHeartbeatError?.(taskId, err);
     }
+    return renewed;
   }
 
-  public startHeartbeat(taskId: string): () => void {
+  public startHeartbeat(
+    taskId: string,
+    expectedEpoch?: number,
+    onLeaseLost?: () => void,
+  ): () => void {
     const everyMs = Math.max(50, Math.floor(this.cfg.leaseMs / 3));
     const timer = setInterval(() => {
-      void this.renewLease(taskId);
+      void this.renewLease(taskId, expectedEpoch).then((ok) => {
+        if (!ok) onLeaseLost?.();
+      });
     }, everyMs);
     timer.unref?.();
     this.activeHeartbeats.add(timer);
@@ -110,6 +125,7 @@ export class RetryLeaseManager {
     errorMessage: string,
     now: Date,
     forceDead: boolean,
+    expectedEpoch?: number,
   ): Promise<RetryTask | null> {
     let updatedTask: RetryTask | null = null;
 
@@ -117,6 +133,9 @@ export class RetryLeaseManager {
       const store = this.storage.get<RetryQueueStore>(RETRY_QUEUE_STORE_KEY);
       const target = store.tasks.find((t) => t.id === taskId);
       if (!target) return;
+      if (expectedEpoch !== undefined && (target.leaseEpoch ?? 0) !== expectedEpoch) {
+        return;
+      }
 
       target.attempts += 1;
       target.lastError = errorMessage;

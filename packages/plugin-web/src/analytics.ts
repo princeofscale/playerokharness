@@ -26,6 +26,34 @@ export interface AnalyticsItemView {
   orders: number;
 }
 
+export interface AnalyticsDailyPoint {
+  date: string;
+  revenue: number;
+  orders: number;
+}
+
+export interface AnalyticsFinancialBreakdown {
+  realizedGross: number;
+  realizedNet: number;
+  refunded: number;
+  pendingGross: number;
+  netProfit: number;
+  fees: number;
+  reconciliationDrift: number;
+}
+
+export interface AnalyticsStockForecastView {
+  ruleIndex: number;
+  label: string;
+  onHand: number;
+  method: string;
+  meanDailyDemand: number;
+  daysToStockout: number | null;
+  reorderPoint: number;
+  safetyStock: number;
+  policy?: string;
+}
+
 export interface AnalyticsView {
   /** ISO timestamp the snapshot was taken at. */
   generatedAt: string;
@@ -40,6 +68,12 @@ export interface AnalyticsView {
   allTime: AnalyticsTotals;
   /** Up to {@link ANALYTICS_TOP_ITEMS} items, highest revenue first. */
   topItems: AnalyticsItemView[];
+  /** Daily series (last 14 days) for sparkline rendering. */
+  dailySeries?: AnalyticsDailyPoint[];
+  /** Optional realized vs pending profit & reconciliation breakdown from @pkh/plugin-analytics. */
+  financial?: AnalyticsFinancialBreakdown | null;
+  /** Optional SBA/TSB stock forecasts per piece delivery rule. */
+  stockForecasts?: AnalyticsStockForecastView[];
 }
 
 /** How many rows the "top items by revenue" list shows. */
@@ -151,6 +185,29 @@ export function computeAnalytics(
     .slice(0, ANALYTICS_TOP_ITEMS)
     .map((item) => ({ ...item, revenue: round2(item.revenue) }));
 
+  const dailyMap = new Map<string, { revenue: number; orders: number }>();
+  for (let d = 13; d >= 0; d -= 1) {
+    const dt = new Date(now - d * 86_400_000);
+    const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    dailyMap.set(key, { revenue: 0, orders: 0 });
+  }
+  for (const order of orders) {
+    const at = Date.parse(order.date);
+    if (Number.isNaN(at)) continue;
+    const dt = new Date(at);
+    const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    const bucket = dailyMap.get(key);
+    if (bucket && typeof order.price === 'number' && Number.isFinite(order.price) && order.price > 0) {
+      bucket.revenue += order.price;
+      bucket.orders += 1;
+    }
+  }
+  const dailySeries: AnalyticsDailyPoint[] = [...dailyMap.entries()].map(([date, v]) => ({
+    date,
+    revenue: round2(v.revenue),
+    orders: v.orders,
+  }));
+
   return {
     generatedAt: new Date(now).toISOString(),
     cachedOrders,
@@ -159,5 +216,6 @@ export function computeAnalytics(
     last30Days: totalsOf(revenue30, orders30),
     allTime: totalsOf(revenueAll, ordersAll),
     topItems,
+    dailySeries,
   };
 }

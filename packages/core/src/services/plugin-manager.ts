@@ -19,12 +19,14 @@ import {
   verifyPluginIntegrity as verifyIntegrityOnDisk,
 } from './plugin-integrity.js';
 import { PluginPermissionError, PluginSandbox } from './plugin-sandbox.js';
-import { PluginSubprocessVerifier, safePluginId } from './plugin-verifier.js';
+import { createIpcPluginComponent } from './plugin-ipc.js';
+import { assertNoSymlinks, PluginSubprocessVerifier, safePluginId } from './plugin-verifier.js';
 
 export { PluginPermissionError };
 
 export interface PluginManagerConfig {
   pluginsDir?: string;
+  isolateUntrusted?: boolean;
 }
 
 export interface ExternalPluginModule {
@@ -48,6 +50,7 @@ interface ManagedPluginEntry {
   component: Component | null;
   configSchema?: z.ZodType<any>;
   trusted: boolean;
+  isolated?: boolean;
   fiber: Fiber | null;
 }
 
@@ -66,10 +69,12 @@ export class PluginManagerService extends Service {
   private readonly entries = new Map<string, ManagedPluginEntry>();
   private readonly sandbox = new PluginSandbox();
   private readonly verifier: PluginSubprocessVerifier;
+  private readonly isolateUntrustedOverride?: boolean;
 
   constructor(ctx: Context, config: PluginManagerConfig = {}) {
     super(ctx, 'plugins');
     this.log = ctx.logger('plugins');
+    this.isolateUntrustedOverride = config.isolateUntrusted;
     this.pluginsDir = config.pluginsDir
       ? path.resolve(config.pluginsDir)
       : ctx.storage.resolvePath('plugins');
@@ -346,6 +351,21 @@ export default class ${className} {
     for (const dirent of dirEntries) {
       if (dirent.name.startsWith('.') || dirent.name === 'node_modules') continue;
 
+      if (dirent.isSymbolicLink()) {
+        const id = dirent.name.replace(/\.(mjs|js)$/, '');
+        const linkPath = path.join(this.pluginsDir, dirent.name);
+        const message = `Symlinks are forbidden in plugin directory: ${linkPath}`;
+        this.log.error(`Плагин «${id}» отклонён (symlink check): ${message}`);
+        this.ctx.get('bootReport', false)?.addError(id, 'load', message);
+        this.entries.set(id, {
+          record: { id, meta: { id, name: id, version: '—' }, enabled: false, sourcePath: linkPath, error: message },
+          component: null,
+          trusted: false,
+          fiber: null,
+        });
+        continue;
+      }
+
       let entryFile: string | null = null;
       let id: string;
 
@@ -366,6 +386,22 @@ export default class ${className} {
       }
 
       if (!entryFile || this.entries.has(id)) continue;
+
+      try {
+        assertNoSymlinks(path.join(this.pluginsDir, dirent.name));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.log.error(`Плагин «${id}» отклонён (symlink check): ${message}`);
+        this.ctx.get('bootReport', false)?.addError(id, 'load', message);
+        this.entries.set(id, {
+          record: { id, meta: { id, name: id, version: '—' }, enabled: false, sourcePath: entryFile, error: message },
+          component: null,
+          trusted: false,
+          fiber: null,
+        });
+        continue;
+      }
+
       this.pinIntegrityBaseline(id, entryFile);
 
       const mismatch = this.detectIntegrityMismatch(id, entryFile);
@@ -578,8 +614,35 @@ export default class ${className} {
     return removed || Boolean(entry);
   }
 
-  private wrapWithPermissions(id: string, component: Component, trusted: boolean): Component {
+  private isIsolateUntrusted(): boolean {
+    if (this.isolateUntrustedOverride !== undefined) return this.isolateUntrustedOverride;
+    try {
+      return Boolean(this.ctx.storage.getConfig().plugins.isolate_untrusted);
+    } catch {
+      return false;
+    }
+  }
+
+  private wrapWithPermissions(
+    id: string,
+    component: Component,
+    trusted: boolean,
+    entry?: ManagedPluginEntry,
+  ): Component {
     if (trusted) return component;
+    const useIpc =
+      Boolean(entry?.isolated || this.isIsolateUntrusted()) &&
+      Boolean(entry?.record.sourcePath && entry.record.sourcePath !== 'builtin');
+    if (useIpc && entry) {
+      return createIpcPluginComponent(id, entry.record.sourcePath, {
+        onUnexpectedExit: (code, signal, stderr) => {
+          entry.record.enabled = false;
+          entry.record.error = `IPC process exited (${code ?? signal ?? 'unknown'})`;
+          this.log.error(`IPC-плагин «${id}» аварийно завершился: ${entry.record.error}`);
+          if (stderr) this.log.debug(stderr.slice(-300));
+        },
+      });
+    }
     const raw = component as Component.Object &
       Component.Function & { inject?: string[]; name?: string };
     const rootStorage = this.ctx.storage;
@@ -612,6 +675,7 @@ export default class ${className} {
         id,
         entry.component,
         entry.trusted || this.isTrusted(id),
+        entry,
       );
       const fiber = this.ctx.use(wrapped, validatedConfig);
       await fiber;

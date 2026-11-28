@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -78,9 +79,34 @@ export function readQueueStats(dataDir: string): DoctorQueueState | null {
  * `pluginsDir` mirrors `--plugins-dir` / PKH_PLUGINS_DIR so the integrity check looks
  * where the bot actually loads plugins from, not always at <dataDir>/plugins.
  */
+function parseNodeSemver(): [number, number, number] {
+  const parts = process.versions.node.split('.').map((n) => Number.parseInt(n, 10) || 0);
+  return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
+}
+
+function isAtLeastNode(majorReq: number, minorReq: number): boolean {
+  const [major, minor] = parseNodeSemver();
+  return major > majorReq || (major === majorReq && minor >= minorReq);
+}
+
+function resolvePokshieldPython(configuredPython: string, startDir: string): string {
+  if (configuredPython.trim()) return configuredPython.trim();
+  if (process.env.PKH_PYTHON?.trim()) return process.env.PKH_PYTHON.trim();
+  const candidates = [
+    path.resolve(startDir, '../venv/bin/python'),
+    path.resolve(startDir, '../.venv/bin/python'),
+    path.resolve(process.cwd(), '../venv/bin/python'),
+    path.resolve(process.cwd(), '../.venv/bin/python'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return 'python3';
+}
+
 export async function buildDoctorReport(
   dataDir: string,
-  options: { pluginsDir?: string; profile?: string } = {},
+  options: { pluginsDir?: string; profile?: string; live?: boolean } = {},
 ): Promise<DoctorReport> {
   const resolvedDataDir = path.resolve(dataDir);
   const pluginsDir =
@@ -94,13 +120,66 @@ export async function buildDoctorReport(
     // Deliberately checked after StorageService was constructed: reading a store creates
     // bot_settings/, and the original doctor reported the same post-creation state.
     const dataDirExists = fs.existsSync(resolvedDataDir);
+    const nodeSupportsSqlite = isAtLeastNode(22, 13);
+    const nodeRecommended = isAtLeastNode(22, 16);
+    const sqliteAvailable = nodeSupportsSqlite && (config.storage.backend !== 'sqlite' || ctx.storage.getSqliteBackend() !== null);
+    const networkFs = ctx.storage.detectNetworkFilesystem();
+    const walStats = ctx.storage.getWalStats();
+    const webBindPublicNoToken =
+      config.web.enabled &&
+      config.web.host !== '127.0.0.1' &&
+      config.web.host !== 'localhost' &&
+      config.web.host !== '::1' &&
+      !config.web.token;
+
+    const pyBin = resolvePokshieldPython(config.playerok.api.antibot.python, resolvedDataDir);
+    const curlCffiProbe = config.playerok.api.antibot.enabled
+      ? spawnSync(pyBin, ['-c', 'import curl_cffi; print(curl_cffi.__version__)'], {
+          encoding: 'utf8',
+          timeout: 3_000,
+        })
+      : null;
+    const curlCffiOk = curlCffiProbe ? curlCffiProbe.status === 0 : true;
+    const curlCffiVersion = curlCffiProbe?.stdout?.trim() || '';
 
     const checks: DoctorCheck[] = [
       {
         id: 'node',
-        label: 'Node.js >= 20',
-        ok: Number(process.versions.node.split('.')[0]) >= 20,
-        detail: process.version,
+        label: 'Node.js >= 22.13',
+        ok: nodeSupportsSqlite,
+        detail: nodeRecommended
+          ? `${process.version} (встроенный node:sqlite + backup/timeout)`
+          : nodeSupportsSqlite
+            ? `${process.version} (минимум 22.13 соблюдён; для sqlite.backup() рекомендуется >= 22.16)`
+            : `${process.version} (требуется >= 22.13.0)`,
+      },
+      {
+        id: 'sqlite-wal',
+        label: 'SQLite WAL / Файловая система',
+        ok: sqliteAvailable && !networkFs,
+        detail: networkFs
+          ? `обнаружена сетевая ФС (${networkFs}) — WAL небезопасен, используйте локальный диск`
+          : `бэкенд=${config.storage.backend}${walStats ? `, WAL frames=${walStats.log}/${walStats.checkpointed}` : ''}`,
+      },
+      {
+        id: 'pokshield',
+        label: 'Антибот pokshield (curl_cffi)',
+        ok: !config.playerok.api.antibot.enabled || config.playerok.api.antibot.mode === 'off' || curlCffiOk,
+        detail: !config.playerok.api.antibot.enabled || config.playerok.api.antibot.mode === 'off'
+          ? 'отключён в настройках'
+          : curlCffiOk
+            ? `${pyBin} (curl_cffi ${curlCffiVersion || 'ok'})`
+            : `${pyBin}: curl_cffi недоступен (бот работает через direct/fallback)`,
+      },
+      {
+        id: 'web-security',
+        label: 'Безопасность Web Admin',
+        ok: !webBindPublicNoToken,
+        detail: webBindPublicNoToken
+          ? `host=${config.web.host} требует PKH_WEB_TOKEN / web.token`
+          : config.web.enabled
+            ? `${config.web.host}:${config.web.port}${config.web.token ? ' (токен задан)' : ' (loopback)'}`
+            : 'веб-панель выключена',
       },
       {
         id: 'data-dir',
@@ -135,6 +214,27 @@ export async function buildDoctorReport(
           : `авторизовано: ${config.telegram.bot.signed_users.length}`,
       },
     ];
+
+    if (options.live && config.web.enabled && config.web.port > 0) {
+      let liveOk = false;
+      let liveDetail = 'не отвечает';
+      try {
+        const probeHost = config.web.host === '0.0.0.0' ? '127.0.0.1' : config.web.host;
+        const res = await fetch(`http://${probeHost}:${config.web.port}/healthz`, {
+          signal: AbortSignal.timeout(2_500),
+        });
+        liveOk = res.ok;
+        liveDetail = `HTTP ${res.status}`;
+      } catch (err) {
+        liveDetail = err instanceof Error ? err.message : String(err);
+      }
+      checks.push({
+        id: 'live-healthz',
+        label: 'Live /healthz',
+        ok: liveOk,
+        detail: liveDetail,
+      });
+    }
 
     const marker = ctx.storage.get<BootMarker>('boot_marker');
     const bootMarker: DoctorBootMarkerState | null = marker?.action

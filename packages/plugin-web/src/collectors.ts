@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import type { Logger } from 'cordis';
 import {
@@ -7,7 +8,12 @@ import {
   VERSION,
 } from '@pkh/core';
 import type { PlayerokService } from '@pkh/adapter';
-import { type AnalyticsView, computeAnalytics } from './analytics.js';
+import {
+  type AnalyticsFinancialBreakdown,
+  type AnalyticsStockForecastView,
+  type AnalyticsView,
+  computeAnalytics,
+} from './analytics.js';
 import {
   type AuditSourceLike,
   type AuditView,
@@ -21,6 +27,7 @@ import type {
   AccountView,
   BootErrorView,
   DealView,
+  LogOrder,
   OverviewView,
   PluginWidgetView,
   QueueStatsView,
@@ -41,11 +48,15 @@ interface QueueTaskLike {
   maxAttempts: number;
   lastError?: string;
   nextRunAt: string;
+  createdAt?: string;
+  dedupeKey?: string;
+  payload?: Record<string, unknown>;
 }
 
 interface RetryQueueLike {
-  getStats(): QueueStatsView & { processing?: number };
-  list(status?: 'pending' | 'dead'): QueueTaskLike[];
+  getStats(detailed?: boolean): QueueStatsView & { processing?: number; paused?: number; queuePaused?: boolean };
+  isQueuePaused?(): boolean;
+  list(status?: 'pending' | 'processing' | 'paused' | 'dead'): QueueTaskLike[];
 }
 
 function describeError(error: unknown): string {
@@ -67,17 +78,58 @@ function toAccountView(account: AccountInfo): AccountView {
 }
 
 function toDealView(order: CachedOrder): DealView {
+  const status =
+    order.hasProblem &&
+    order.status !== 'CONFIRMED' &&
+    order.status !== 'CONFIRMED_AUTOMATICALLY' &&
+    order.status !== 'ROLLED_BACK'
+      ? 'PROBLEM'
+      : order.status;
   return {
     id: order.id,
     itemId: order.item_id,
     itemName: order.item_name,
     price: order.price,
-    status: order.status,
+    status,
     date: order.date,
   };
 }
 
+function redactPayloadSummary(payload: Record<string, unknown> | undefined): string {
+  if (!payload || Object.keys(payload).length === 0) return '—';
+  const serialized = JSON.stringify(payload);
+  const sha = crypto.createHash('sha256').update(serialized).digest('hex').slice(0, 6);
+  const safeKeys = Object.keys(payload).slice(0, 4).join(',');
+  return `[REDACTED:len=${serialized.length}:sha=${sha}${safeKeys ? `:keys=${safeKeys}` : ''}]`;
+}
+
+interface AnalyticsServiceLike {
+  getFinancialReport?: (opts: { period: 'day' | 'week' | 'month' | 'all' }) => {
+    realizedGrossMinor?: number;
+    realizedNetMinor?: number;
+    refundsMinor?: number;
+    pendingGrossMinor?: number;
+    platformFeeMinor?: number;
+    boostCostMinor?: number;
+    withdrawFeeMinor?: number;
+    reconciliationDriftTotal?: number;
+  };
+  getStockForecasts?: (now?: number, windowDays?: number) => Array<{
+    itemId?: string;
+    itemName?: string;
+    availableKeys?: number;
+    method?: string;
+    dailyDemandRate?: number;
+    runwayDays?: number | null;
+    reorderPoint?: number;
+    safetyStock?: number;
+    needsReorder?: boolean;
+  }>;
+}
+
 function toQueueTaskView(task: QueueTaskLike): QueueTaskView {
+  const rawName = task.payload?.itemName;
+  const itemName = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : null;
   return {
     id: task.id,
     kind: task.kind,
@@ -86,6 +138,12 @@ function toQueueTaskView(task: QueueTaskLike): QueueTaskView {
     maxAttempts: task.maxAttempts,
     lastError: task.lastError ?? null,
     nextRunAt: task.nextRunAt,
+    createdAt: task.createdAt,
+    itemName,
+    dedupeKey: task.dedupeKey ?? null,
+    payloadSummary: redactPayloadSummary(task.payload),
+    isIdempotent:
+      (task.kind === 'send_message' || task.kind === 'update_deal') && Boolean(task.dedupeKey),
   };
 }
 
@@ -94,8 +152,17 @@ function compareDealsNewestFirst(left: DealView, right: DealView): number {
   return right.date.localeCompare(left.date);
 }
 
+const QUEUE_STATUS_ORDER: Record<string, number> = {
+  processing: 0,
+  pending: 1,
+  paused: 2,
+  dead: 3,
+};
+
 function compareQueueTasks(left: QueueTaskView, right: QueueTaskView): number {
-  if (left.status !== right.status) return left.status === 'pending' ? -1 : 1;
+  if (left.status !== right.status) {
+    return (QUEUE_STATUS_ORDER[left.status] ?? 9) - (QUEUE_STATUS_ORDER[right.status] ?? 9);
+  }
   return left.nextRunAt.localeCompare(right.nextRunAt);
 }
 
@@ -138,6 +205,28 @@ export class DashboardDataCollector {
 
   public async buildOverview(host: string, port: number): Promise<OverviewView> {
     const [account, widgets] = await Promise.all([this.readAccount(), this.collectWidgets()]);
+    let transport: OverviewView['transport'];
+    try {
+      const diag = this.ctx.playerok?.getDiagnostics?.();
+      transport = diag
+        ? {
+            mode: diag.antibot?.mode ?? 'off',
+            wsState: diag.wsState ?? 'down',
+            cookieAgeSeconds: diag.antibot?.cookieAgeSeconds ?? 0,
+            singleflightSaved: diag.antibot?.singleflightSaved ?? 0,
+            driftEventsTotal: diag.driftEventsTotal ?? 0,
+            safeReadOnly: Boolean(diag.safeReadOnly),
+          }
+        : null;
+    } catch {
+      transport = null;
+    }
+    let walStats: { busy: number; log: number; checkpointed: number } | null;
+    try {
+      walStats = this.ctx.storage.getWalStats?.() ?? null;
+    } catch {
+      walStats = null;
+    }
     return {
       version: VERSION,
       uptimeSeconds: Math.round((Date.now() - this.startedAt) / 1000),
@@ -150,6 +239,8 @@ export class DashboardDataCollector {
       plugins: this.readPluginSummary(),
       bootErrors: this.readBootErrors(),
       widgets,
+      transport,
+      walStats,
     };
   }
 
@@ -178,7 +269,51 @@ export class DashboardDataCollector {
     } catch (error) {
       this.log.warn(`Не удалось прочитать кэш сделок для аналитики: ${describeError(error)}`);
     }
-    return computeAnalytics(Object.values(cached), Date.now());
+    const base = computeAnalytics(Object.values(cached), Date.now());
+    const svc = this.ctx.get('analytics' as keyof Context & string, false) as
+      | AnalyticsServiceLike
+      | undefined;
+    if (!svc) return base;
+
+    try {
+      const report = svc.getFinancialReport?.({ period: 'month' });
+      const minorToRub = (v?: number) => Math.trunc(v ?? 0) / 100;
+      const financial: AnalyticsFinancialBreakdown | null = report
+        ? {
+            realizedGross: minorToRub(report.realizedGrossMinor),
+            realizedNet: minorToRub(report.realizedNetMinor),
+            refunded: minorToRub(report.refundsMinor),
+            pendingGross: minorToRub(report.pendingGrossMinor),
+            netProfit: minorToRub(report.realizedNetMinor),
+            fees: minorToRub(
+              (report.platformFeeMinor ?? 0) +
+                (report.boostCostMinor ?? 0) +
+                (report.withdrawFeeMinor ?? 0),
+            ),
+            reconciliationDrift: Number(report.reconciliationDriftTotal ?? 0),
+          }
+        : null;
+      const rawForecasts = svc.getStockForecasts?.() ?? [];
+      const stockForecasts: AnalyticsStockForecastView[] = rawForecasts.map((raw, idx) => ({
+        ruleIndex: idx,
+        label: raw.itemName || raw.itemId || `#${idx + 1}`,
+        onHand: Number(raw.availableKeys ?? 0),
+        method: String(raw.method ?? 'min_max'),
+        meanDailyDemand: Number(raw.dailyDemandRate ?? 0),
+        daysToStockout: raw.runwayDays ?? null,
+        reorderPoint: Number(raw.reorderPoint ?? 0),
+        safetyStock: Number(raw.safetyStock ?? 0),
+        policy: raw.needsReorder ? 'нужно пополнение' : 'в норме',
+      }));
+      return {
+        ...base,
+        financial,
+        stockForecasts,
+      };
+    } catch (error) {
+      this.log.warn(`Не удалось дополнить аналитику из AnalyticsService: ${describeError(error)}`);
+      return base;
+    }
   }
 
   public collectDeals(): { total: number; deals: DealView[] } {
@@ -197,8 +332,18 @@ export class DashboardDataCollector {
     const queue = this.retryQueue();
     if (!queue) return { stats: null, tasks: [] };
     try {
-      const stats = queue.getStats();
-      const tasks = queue.list().map(toQueueTaskView).sort(compareQueueTasks).slice(0, MAX_QUEUE_ROWS);
+      const rawStats = queue.getStats(true);
+      const allTasks = queue.list();
+      const pausedCount = allTasks.filter((t) => t.status === 'paused').length;
+      const stats: QueueStatsView = {
+        pending: rawStats.pending,
+        dead: rawStats.dead,
+        total: rawStats.total,
+        paused: rawStats.paused ?? pausedCount,
+        processing: rawStats.processing ?? 0,
+        queuePaused: Boolean(rawStats.queuePaused ?? queue.isQueuePaused?.()),
+      };
+      const tasks = allTasks.map(toQueueTaskView).sort(compareQueueTasks).slice(0, MAX_QUEUE_ROWS);
       return { stats, tasks };
     } catch (error) {
       this.log.warn(`Не удалось прочитать очередь повторов: ${describeError(error)}`);
@@ -221,6 +366,30 @@ export class DashboardDataCollector {
 
   public collectMetrics(sseClients: number, accessTokens: number): MetricsView {
     const memory = process.memoryUsage();
+    let diag: ReturnType<PlayerokService['getDiagnostics']> | null;
+    try {
+      diag = this.ctx.playerok?.getDiagnostics?.() ?? null;
+    } catch {
+      diag = null;
+    }
+    let walStats: { log: number; checkpointed: number } | null;
+    try {
+      walStats = this.ctx.storage.getWalStats?.() ?? null;
+    } catch {
+      walStats = null;
+    }
+    let driftTotal: number | null = null;
+    try {
+      const svc = this.ctx.get('analytics' as keyof Context & string, false) as
+        | AnalyticsServiceLike
+        | undefined;
+      if (svc?.getFinancialReport) {
+        const rep = svc.getFinancialReport({ period: 'month' });
+        driftTotal = Number(rep?.reconciliationDriftTotal ?? 0);
+      }
+    } catch {
+      driftTotal = null;
+    }
     return {
       version: VERSION,
       uptimeSeconds: Math.max(0, (Date.now() - this.startedAt) / 1000),
@@ -233,14 +402,49 @@ export class DashboardDataCollector {
       pluginsEnabled: this.readPluginSummary().enabled,
       sseClients,
       accessTokens,
+      ...(diag
+        ? {
+            antibot: {
+              cookieAgeSeconds: diag.antibot?.cookieAgeSeconds ?? 0,
+              singleflightSaved: diag.antibot?.singleflightSaved ?? 0,
+              challengesTotal: diag.antibot?.challenges ?? 0,
+            },
+            wsState: diag.wsState,
+            driftEventsTotal: diag.driftEventsTotal,
+            safeReadOnly: diag.safeReadOnly,
+          }
+        : {}),
+      ...(walStats ? { walFrames: { log: walStats.log, checkpointed: walStats.checkpointed } } : {}),
+      ...(driftTotal !== null ? { reconciliationDriftTotal: driftTotal } : {}),
     };
   }
 
-  public readLogLines(): string[] {
+  public readLogLines(
+    order: LogOrder = 'desc',
+    filter: { q?: string; level?: string; module?: string } = {},
+  ): string[] {
     const sink = this.ctx.get('logSink', false);
     if (!sink) return [];
     try {
-      return sink.getRecentLines(MAX_LOG_LINES).slice(-MAX_LOG_LINES);
+      let lines = sink.getRecentLines(MAX_LOG_LINES * 2);
+      const q = filter.q?.trim().toLowerCase() ?? '';
+      const level = filter.level?.trim().toUpperCase() ?? '';
+      const mod = filter.module?.trim().toLowerCase() ?? '';
+      if (q || level || mod) {
+        lines = lines.filter((line) => {
+          const lower = line.toLowerCase();
+          if (q && !lower.includes(q)) return false;
+          if (level && !line.toUpperCase().includes(`[${level}]`) && !lower.includes(`"level":"${level.toLowerCase()}"`)) {
+            return false;
+          }
+          if (mod && !lower.includes(`[${mod}]`) && !lower.includes(mod)) {
+            return false;
+          }
+          return true;
+        });
+      }
+      const sliced = lines.slice(-MAX_LOG_LINES);
+      return order === 'asc' ? sliced : sliced.reverse();
     } catch (error) {
       this.log.warn(`Не удалось прочитать логи: ${describeError(error)}`);
       return [];
@@ -251,6 +455,9 @@ export class DashboardDataCollector {
     const playerok: PlayerokService = this.ctx.playerok;
     const current: AccountInfo | null = playerok.account;
     if (current) return { account: current, error: null };
+    if (playerok.setupProblem) {
+      return { account: null, error: playerok.setupProblem.text };
+    }
 
     const now = Date.now();
     if (this.accountCache && now - this.accountCache.at < ACCOUNT_CACHE_MS) {

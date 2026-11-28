@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { HttpsProxyAgent } from 'https-proxy-agent';
+import { DEFAULT_PLAYEROK_USER_AGENT } from './http-client.js';
 import type { OutboundMetricsTracker } from './metrics-tracker.js';
 import { GQL_QUERIES } from './queries.js';
 import type { TokenBucket } from './rate-limit.js';
@@ -11,11 +12,12 @@ export interface GraphQLWsFrame {
   payload?: { data?: unknown };
 }
 
+export type WsConnectionState = 'down' | 'polling_fallback' | 'ws_ok';
+
 export interface GraphQLWsClientOptions {
   wsUrl: string;
   baseUrl: string;
-  cookieHeader: string;
-  userAgent: string;
+  cookieHeader: string | (() => string);
   proxyUrl: string | null;
   pingIntervalMs: number;
   limiter: TokenBucket;
@@ -33,8 +35,7 @@ export interface GraphQLWsClientOptions {
 export class GraphQLWsClient {
   private readonly wsUrl: string;
   private readonly baseUrl: string;
-  private readonly cookieHeader: string;
-  private readonly userAgent: string;
+  private readonly getCookieHeader: () => string;
   private readonly wsAgent?: HttpsProxyAgent<string>;
   private readonly pingIntervalMs: number;
   private readonly limiter: TokenBucket;
@@ -51,14 +52,17 @@ export class GraphQLWsClient {
   private reconnectAttempts = 0;
   private lastRecvAt = 0;
   private lostAt: number | null = null;
+  private connectionState: WsConnectionState = 'down';
   private readonly chatSubIds = new Map<string, string>();
   private readonly subscribedChatIds = new Set<string>();
 
   constructor(options: GraphQLWsClientOptions) {
     this.wsUrl = options.wsUrl;
     this.baseUrl = options.baseUrl;
-    this.cookieHeader = options.cookieHeader;
-    this.userAgent = options.userAgent;
+    this.getCookieHeader =
+      typeof options.cookieHeader === 'function'
+        ? options.cookieHeader
+        : () => options.cookieHeader as string;
     this.pingIntervalMs = options.pingIntervalMs;
     this.limiter = options.limiter;
     this.metrics = options.metrics;
@@ -71,6 +75,10 @@ export class GraphQLWsClient {
       onNextData: options.onNextData,
       onReconnectCatchUp: options.onReconnectCatchUp,
     };
+  }
+
+  public get state(): WsConnectionState {
+    return this.connectionState;
   }
 
   public getChatIdForSubscription(subId: string): string | undefined {
@@ -136,9 +144,9 @@ export class GraphQLWsClient {
 
     const ws = new WebSocket(this.wsUrl, 'graphql-transport-ws', {
       headers: {
-        cookie: this.cookieHeader,
+        cookie: this.getCookieHeader(),
         origin: this.baseUrl,
-        'user-agent': this.userAgent,
+        'user-agent': DEFAULT_PLAYEROK_USER_AGENT,
       },
       agent: this.wsAgent,
       handshakeTimeout: 15_000,
@@ -168,6 +176,7 @@ export class GraphQLWsClient {
         this.pingTimer = null;
       }
       if (!this.closed) {
+        this.connectionState = 'polling_fallback';
         if (this.lostAt === null) {
           this.lostAt = this.lastRecvAt || Date.now();
         }
@@ -204,6 +213,7 @@ export class GraphQLWsClient {
 
       if (msg.type === 'connection_ack') {
         this.reconnectAttempts = 0;
+        this.connectionState = 'ws_ok';
         const accountId = this.callbacks.getAccountId();
 
         if (accountId) {
@@ -256,6 +266,7 @@ export class GraphQLWsClient {
 
   public close(): void {
     this.closed = true;
+    this.connectionState = 'down';
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

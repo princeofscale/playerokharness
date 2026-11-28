@@ -62,7 +62,6 @@ export function renderSetupMode(problem: SetupProblem): RenderedView {
   const kb = new InlineKeyboard()
     .text('🍪 Указать Cookies', 'fsm:conn:pl_cookies')
     .text('🌐 Прокси PlayerOK', 'fsm:conn:pl_proxy').row()
-    .text('🖥️ User-Agent', 'fsm:conn:pl_ua')
     .text('🛜 Все параметры', 'menu:conn').row()
     .text('🧙 Интерактивный мастер', 'wiz:home').row()
     .text('🚀 Проверить и запустить', 'action:setup_launch').row()

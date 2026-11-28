@@ -21,10 +21,51 @@ export const AnalyticsDaySchema = z.object({
   items: z.record(z.string(), AnalyticsItemSchema).default({}),
 });
 
+export const LedgerEntryTypeSchema = z.enum([
+  'ORDER_CONFIRMED',
+  'ORDER_REFUNDED',
+  'LOT_BOOST_FEE',
+  'WITHDRAW_FEE',
+]);
+export type LedgerEntryType = z.infer<typeof LedgerEntryTypeSchema>;
+
+export const AnalyticsLedgerEntrySchema = z.object({
+  idempotencyKey: z.string(),
+  orderId: z.string().nullable().default(null),
+  entryType: LedgerEntryTypeSchema,
+  grossMinor: z.number().int().default(0),
+  platformFeeMinor: z.number().int().default(0),
+  boostCostMinor: z.number().int().default(0),
+  withdrawFeeMinor: z.number().int().default(0),
+  cogsMinor: z.number().int().default(0),
+  netMinor: z.number().int().default(0),
+  itemId: z.string().nullable().default(null),
+  itemName: z.string().nullable().default(null),
+  createdAtMs: z.number().int().nonnegative(),
+  dayKey: z.string(),
+});
+export type AnalyticsLedgerEntry = z.infer<typeof AnalyticsLedgerEntrySchema>;
+
+export const AnalyticsMonthlyRollupSchema = z.object({
+  monthKey: z.string(),
+  grossMinor: z.number().int().default(0),
+  platformFeeMinor: z.number().int().default(0),
+  boostCostMinor: z.number().int().default(0),
+  withdrawFeeMinor: z.number().int().default(0),
+  cogsMinor: z.number().int().default(0),
+  netMinor: z.number().int().default(0),
+  orders: z.number().int().nonnegative().default(0),
+  refunds: z.number().int().nonnegative().default(0),
+});
+export type AnalyticsMonthlyRollup = z.infer<typeof AnalyticsMonthlyRollupSchema>;
+
 export const AnalyticsStoreSchema = z.object({
   days: z.record(z.string(), AnalyticsDaySchema).default({}),
   seenDeals: z.array(z.string()).default([]),
   updatedAt: z.string().default(''),
+  ledgerEntries: z.array(AnalyticsLedgerEntrySchema).optional(),
+  monthlyRollups: z.record(z.string(), AnalyticsMonthlyRollupSchema).optional(),
+  reconciliationDriftTotal: z.number().int().nonnegative().optional(),
 });
 
 export type AnalyticsItem = z.infer<typeof AnalyticsItemSchema>;
@@ -71,6 +112,46 @@ export interface AnalyticsBackfillResult {
 
 export interface AnalyticsConfig {
   enableBackfill?: boolean;
+  /** Optional IANA timezone for calendar day buckets (e.g. 'Europe/Moscow'); defaults to UTC. */
+  timeZone?: string;
+}
+
+export interface AnalyticsFinancialReport {
+  period: AnalyticsPeriod;
+  realizedGrossMinor: number;
+  platformFeeMinor: number;
+  boostCostMinor: number;
+  withdrawFeeMinor: number;
+  cogsMinor: number;
+  refundsMinor: number;
+  realizedNetMinor: number;
+  marginPct: number | null;
+  effectiveTakeRatePct: number | null;
+  confirmedOrders: number;
+  refundedOrders: number;
+  completionRatePct: number | null;
+  refundRatePct: number | null;
+  pendingCount: number;
+  pendingGrossMinor: number;
+  pendingEstNetMinor: number;
+  reconciliationDriftTotal: number;
+  monthlyRollups: AnalyticsMonthlyRollup[];
+}
+
+export interface AnalyticsReconciliationResult {
+  reconciled: number;
+  driftCount: number;
+  pendingCount: number;
+  pendingGrossMinor: number;
+  pendingEstNetMinor: number;
+}
+
+export function toMinorUnits(amount: number): number {
+  return Number.isFinite(amount) ? Math.round(amount * 100) : 0;
+}
+
+export function fromMinorUnits(minor: number): number {
+  return Math.trunc(minor) / 100;
 }
 
 export const ANALYTICS_PERIOD_SPAN_DAYS: Record<Exclude<AnalyticsPeriod, 'all'>, number> = {
@@ -98,7 +179,23 @@ export const IGNORED_TRANSACTION_STATUSES: ReadonlySet<string> = new Set<string>
 
 const pad2 = (value: number): string => String(value).padStart(2, '0');
 
-export function analyticsDayKey(date: Date): string {
+export function analyticsDayKey(date: Date, timeZone?: string): string {
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(date);
+      const year = parts.find((p) => p.type === 'year')?.value;
+      const month = parts.find((p) => p.type === 'month')?.value;
+      const day = parts.find((p) => p.type === 'day')?.value;
+      if (year && month && day) return `${year}-${month}-${day}`;
+    } catch {
+      // invalid timezone falls back to UTC
+    }
+  }
   return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`;
 }
 

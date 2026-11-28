@@ -1,6 +1,17 @@
+# Контекст сборки — только исходники. Зависимости pnpm ставит внутри образа сам,
+# а локальные node_modules, dist и tsconfig.tsbuildinfo в контексте ломают
+# инкрементальную сборку: tsc увидит чужой tsbuildinfo и пропустит emit.
+#
+# Паттерны без `**/` в Docker матчатся только от корня контекста, поэтому вложенные
+# каталоги пакетов перечислены явно (`**/...`).
+**/node_modules
 node_modules
+**/dist
 dist
+**/*.tsbuildinfo
 *.tsbuildinfo
+**/coverage
+coverage
 .git
 .github
 test
@@ -10,9 +21,19 @@ bot_settings
 plugins
 profiles
 backups
+# Каталог данных compose: settings.yaml/.credentials.yaml и журналы не должны
+# уезжать в контекст сборки и в образ.
+data
+venv
+**/.venv
 settings.yaml
 .credentials.yaml
 *.credentials.yaml
 .env
 *.bak
 .DS_Store
+# Python-артефакты sidecar pokshield (сам каталог tools/ в образ НЕ исключается:
+# Dockerfile копирует tools/pokshield и ставит curl_cffi из requirements.txt).
+**/__pycache__
+**/*.pyc
+tools/**/.venv

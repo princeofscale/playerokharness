@@ -438,6 +438,29 @@ export class TelegramSettingsRouter {
       return true;
     }
 
+    if (section === 'cfg' && arg1 === 'sources') {
+      await gctx.answerCallbackQuery().catch(() => {});
+      const provenance = storage.configManager?.getConfigProvenance?.() ?? [];
+      const highlighted = provenance
+        .filter((item) => item.lockedByEnv || item.source !== 'default')
+        .slice(0, 20);
+      const lines = [
+        '<b>📐 Источники конфигурации (Provenance)</b>',
+        '',
+        highlighted.length === 0
+          ? 'Все параметры используют значения по умолчанию.'
+          : highlighted
+              .map(
+                (p) =>
+                  `• <code>${p.path}</code> = <code>${p.sensitive && p.value ? '***' : JSON.stringify(p.value)}</code> [${p.source}${p.lockedByEnv ? ` 🔒 ${p.envVar}` : ''}]`,
+              )
+              .join('\n'),
+      ];
+      const kb = new InlineKeyboard().text('⬅️ Назад', 'menu:other');
+      await this.deps.showView(gctx, { text: lines.join('\n'), keyboard: kb });
+      return true;
+    }
+
     if (section === 'ext') {
       const ext = this.deps.ctx.get('extensions', false);
       if (arg1 === 'list') {

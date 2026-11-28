@@ -36,6 +36,9 @@ export class AutoBumpService extends Service {
 
   public readonly itemPositions = new Map<string, TrackedPosition>();
   private readonly log;
+  private bumpInFlight = false;
+  private lastTickErrorAt = 0;
+  private static readonly ERROR_BACKOFF_MS = 2 * 60 * 1000;
 
   constructor(ctx: Context, config: AutoBumpConfig = {}) {
     super(ctx, 'autoBump');
@@ -58,20 +61,40 @@ export class AutoBumpService extends Service {
   }
 
   public async tick(now: Date = new Date()): Promise<void> {
+    if (!this.ctx.playerok.account) return;
+    if (this.bumpInFlight) return;
+    if (
+      this.lastTickErrorAt > 0 &&
+      now.getTime() - this.lastTickErrorAt < AutoBumpService.ERROR_BACKOFF_MS
+    ) {
+      return;
+    }
+
     const cfg = this.ctx.storage.getConfig();
     const bump = cfg.playerok.auto_bump_items;
     if (!bump.enabled) return;
 
-    if (bump.mode === 'position') {
-      const threshold = getCurrentBumpPosition(cfg, now);
-      if (threshold > 0 && isDue(bump.last_check_time, bump.check_interval || 120, now)) {
-        await this.checkItemsPositions(now);
+    this.bumpInFlight = true;
+    try {
+      if (bump.mode === 'position') {
+        const threshold = getCurrentBumpPosition(cfg, now);
+        if (threshold > 0 && isDue(bump.last_check_time, bump.check_interval || 120, now)) {
+          await this.checkItemsPositions(now);
+        }
+      } else {
+        const interval = getCurrentBumpInterval(cfg, now);
+        if (interval > 0 && isDue(bump.last_time, interval, now)) {
+          await this.bumpItems(now);
+        }
       }
-    } else {
-      const interval = getCurrentBumpInterval(cfg, now);
-      if (interval > 0 && isDue(bump.last_time, interval, now)) {
-        await this.bumpItems(now);
-      }
+      this.lastTickErrorAt = 0;
+    } catch (err) {
+      this.lastTickErrorAt = now.getTime();
+      this.log.error(
+        `Ошибка цикла автоподнятия (пауза 2 мин): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      this.bumpInFlight = false;
     }
   }
 
@@ -92,13 +115,22 @@ export class AutoBumpService extends Service {
         await this.ctx.playerok.increaseItemPriorityStatus(item.id, prem.id);
       } catch (bumpErr) {
         const msg = bumpErr instanceof Error ? bumpErr.message : String(bumpErr);
+        const statusCode = (bumpErr as { statusCode?: unknown }).statusCode;
+        const isPermanent =
+          bumpErr instanceof Error &&
+          (bumpErr.name === 'UnauthorizedError' ||
+            bumpErr.name === 'BotCheckDetectedError' ||
+            (typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429) ||
+            /Cannot query field|Unknown argument|GraphQL error/i.test(msg));
         const retryQueue = this.ctx.get('retryQueue', false);
-        if (retryQueue) {
+        if (retryQueue && !isPermanent) {
           try {
             await retryQueue.enqueue({
               kind: 'bump_item',
-              payload: { itemId: item.id, priorityStatusId: prem.id },
+              payload: { itemId: item.id, itemName: item.name, priorityStatusId: prem.id },
               dedupeKey: `bump:${item.id}`,
+              maxAttempts: 3,
+              initialDelayMs: 30_000,
               error: msg,
             });
           } catch (enqueueErr) {
@@ -117,7 +149,7 @@ export class AutoBumpService extends Service {
       });
 
       this.log.info(
-        `«${item.name}» поднят${reason ? ` (${reason})` : ''}. Позиция: ${item.sequence ?? '?'} -> 1`,
+        `Поднят лот «${item.name}»${reason ? ` (${reason})` : ''} · позиция: ${item.sequence ?? '?'} -> 1`,
       );
 
       auditOnce(this.ctx, {
@@ -140,7 +172,7 @@ export class AutoBumpService extends Service {
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.log.error(`Ошибка поднятия товара «${itemOrProfile.name}»: ${msg}`);
+      this.log.error(`Ошибка поднятия лота «${itemOrProfile.name}»: ${msg}`);
       auditOnce(this.ctx, {
         action: 'bump.failed',
         outcome: 'failed',
@@ -157,23 +189,47 @@ export class AutoBumpService extends Service {
   }
 
   public async bumpItems(now: Date = new Date()): Promise<{ total: number; bumped: number }> {
+    const items = await this.ctx.playerok.getMyItems({ statuses: [ItemStatuses.APPROVED] });
     this.ctx.storage.updateConfig((cfg) => {
       cfg.playerok.auto_bump_items.last_time = now.toISOString();
     });
 
-    const items = await this.ctx.playerok.getMyItems({ statuses: [ItemStatuses.APPROVED] });
     const candidates = items.filter((it) => it.priority !== PriorityTypes.DEFAULT);
-    let bumped = 0;
+    const eligible = candidates.filter((it) => this.isBumpItemMatched(it));
+    const freeCount = items.length - candidates.length;
+    const excludedCount = candidates.length - eligible.length;
 
-    for (const item of candidates) {
+    const cfg = this.ctx.storage.getConfig();
+    const intervalSec = getCurrentBumpInterval(cfg, now);
+    const intervalMin = Math.round(intervalSec / 60);
+
+    if (eligible.length === 0) {
+      this.log.info(
+        `Поднятие лотов: подходящих премиум-лотов нет (активных: ${items.length}, бесплатных: ${freeCount}${excludedCount > 0 ? `, исключено фильтром: ${excludedCount}` : ''}${intervalMin > 0 ? `, следующая проверка через ${intervalMin} мин` : ''})`,
+      );
+      this.cleanOldBumpedItems(now);
+      return { total: candidates.length, bumped: 0 };
+    }
+
+    this.log.info(
+      `Поднятие лотов: начинаю цикл — к поднятию ${eligible.length} из ${items.length} активных (бесплатных: ${freeCount}${excludedCount > 0 ? `, исключено: ${excludedCount}` : ''})`,
+    );
+
+    let bumped = 0;
+    for (const item of eligible) {
       if (await this.bumpItem(item)) bumped += 1;
     }
+
+    this.log.info(
+      `Поднятие лотов завершено: поднято ${bumped} из ${eligible.length}${intervalMin > 0 ? `, следующий цикл через ${intervalMin} мин` : ''}`,
+    );
 
     this.cleanOldBumpedItems(now);
     return { total: candidates.length, bumped };
   }
 
   public async checkItemsPositions(now: Date = new Date()): Promise<{ total: number; bumped: number }> {
+    const items = await this.ctx.playerok.getMyItems({ statuses: [ItemStatuses.APPROVED] });
     this.ctx.storage.updateConfig((cfg) => {
       cfg.playerok.auto_bump_items.last_check_time = now.toISOString();
     });
@@ -182,13 +238,22 @@ export class AutoBumpService extends Service {
     const threshold = getCurrentBumpPosition(cfg, now);
     const cooldown = cfg.playerok.auto_bump_items.cooldown || 0;
 
-    const items = await this.ctx.playerok.getMyItems({ statuses: [ItemStatuses.APPROVED] });
     const candidates = items.filter(
       (it) => it.priority !== PriorityTypes.DEFAULT && this.isBumpItemMatched(it),
     );
 
+    if (candidates.length === 0) {
+      this.log.info(
+        `Проверка позиций: нет премиум-лотов для отслеживания (активных: ${items.length}, порог ≤ ${threshold})`,
+      );
+      this.cleanOldBumpedItems(now);
+      return { total: 0, bumped: 0 };
+    }
+
     const bumpedHistory = this.ctx.storage.getBumpedItems();
     const checkedIds = new Set<string>();
+    const pendingConfirm: string[] = [];
+    const onCooldown: string[] = [];
     let bumped = 0;
 
     for (const item of candidates) {
@@ -197,7 +262,7 @@ export class AutoBumpService extends Service {
       try {
         full = await this.ctx.playerok.getItem({ id: item.id });
       } catch (err) {
-        this.log.error(`Не удалось получить позицию товара «${item.name}»: ${err instanceof Error ? err.message : String(err)}`);
+        this.log.error(`Не удалось получить позицию лота «${item.name}»: ${err instanceof Error ? err.message : String(err)}`);
         continue;
       }
 
@@ -218,8 +283,15 @@ export class AutoBumpService extends Service {
         checkedAt: now.toISOString(),
       });
 
+      if (streak === 1) {
+        pendingConfirm.push(`«${full.name}» (#${full.sequence}, ждём 2-е подтверждение)`);
+        continue;
+      }
       if (streak < 2) continue;
-      if (!isDue(bumpedHistory[full.id], cooldown, now)) continue;
+      if (!isDue(bumpedHistory[full.id], cooldown, now)) {
+        onCooldown.push(`«${full.name}» (#${full.sequence})`);
+        continue;
+      }
 
       if (await this.bumpItem(full, `выпал на ${full.sequence} место`)) {
         bumped += 1;
@@ -236,6 +308,18 @@ export class AutoBumpService extends Service {
     for (const id of Array.from(this.itemPositions.keys())) {
       if (!checkedIds.has(id)) this.itemPositions.delete(id);
     }
+
+    const summaryParts = [
+      `проверено ${candidates.length} лот(ов)`,
+      `порог ≤ ${threshold}`,
+      `поднято: ${bumped}`,
+    ];
+    if (pendingConfirm.length > 0) summaryParts.push(`ниже порога: ${pendingConfirm.join(', ')}`);
+    if (onCooldown.length > 0) summaryParts.push(`на кулдауне: ${onCooldown.join(', ')}`);
+    if (bumped === 0 && pendingConfirm.length === 0 && onCooldown.length === 0) {
+      summaryParts.push('все лоты в топе');
+    }
+    this.log.info(`Проверка позиций: ${summaryParts.join(' · ')}`);
 
     this.cleanOldBumpedItems(now);
     return { total: candidates.length, bumped };

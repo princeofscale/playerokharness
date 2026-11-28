@@ -3,7 +3,7 @@ import { ItemDealStatuses, z } from '@pkh/core';
 
 export const RETRY_QUEUE_STORE_KEY = 'retry_queue';
 
-export const RetryTaskStatusSchema = z.enum(['pending', 'processing', 'dead']);
+export const RetryTaskStatusSchema = z.enum(['pending', 'processing', 'paused', 'dead']);
 export type RetryTaskStatus = z.infer<typeof RetryTaskStatusSchema>;
 
 export const RetryTaskSchema = z.object({
@@ -19,18 +19,24 @@ export const RetryTaskSchema = z.object({
   status: RetryTaskStatusSchema.default('pending'),
   claimedAt: z.string().optional(),
   claimedBy: z.string().optional(),
+  leaseEpoch: z.number().int().nonnegative().optional(),
   deadAt: z.string().optional(),
 });
 
 export type RetryTask = z.infer<typeof RetryTaskSchema>;
 
 export const RetryQueueStoreSchema = z.object({
+  paused: z.boolean().optional(),
   tasks: z.array(RetryTaskSchema).default([]),
 });
 
 export type RetryQueueStore = z.infer<typeof RetryQueueStoreSchema>;
 
-export type RetryTaskHandler = (payload: Record<string, unknown>, task: RetryTask) => Promise<void> | void;
+export type RetryTaskHandler = (
+  payload: Record<string, unknown>,
+  task: RetryTask,
+  signal?: AbortSignal,
+) => Promise<void> | void;
 
 export interface EnqueueTaskOptions {
   kind: string;
@@ -56,9 +62,16 @@ export interface RetryQueueStats {
   pending: number;
   dead: number;
   total: number;
+  paused?: number;
+  queuePaused?: boolean;
   processing?: number;
   expiredLeases?: number;
   pruned?: number;
+}
+
+export interface UpdateTaskOptions {
+  maxAttempts?: number;
+  delaySeconds?: number;
 }
 
 export interface ProcessDueResult {

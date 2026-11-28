@@ -126,6 +126,8 @@ export interface ItemProfile {
   viewsCounter?: number | null;
   feeMultiplier?: number | null;
   createdAt?: string | null;
+  updatedAt?: string | null;
+  statusExpirationDate?: string | null;
   sequence?: number | null;
 }
 

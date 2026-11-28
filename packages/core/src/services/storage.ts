@@ -118,6 +118,7 @@ export class StorageService extends Service {
     this.idempotency = new IdempotencyLedger({
       getIdempotencyStore: () => this.get<IdempotencyStore>('idempotency'),
       updateIdempotencyStore: (updater) => this.update<IdempotencyStore>('idempotency', updater),
+      getSqliteBackend: () => this.sqlite,
     });
 
     this.registerBuiltInStores();
@@ -145,6 +146,58 @@ export class StorageService extends Service {
 
   public getBackendType(): 'json' | 'sqlite' {
     return this.backendType;
+  }
+
+  public getSqliteBackend(): SqliteKeyValueBackend | null {
+    return this.sqlite;
+  }
+
+  public getWalStats(): { busy: number; log: number; checkpointed: number } | null {
+    if (!this.sqlite) return null;
+    try {
+      return this.sqlite.pragmaWalCheckpoint('NOOP');
+    } catch {
+      return null;
+    }
+  }
+
+  public checkpointWal(mode: 'NOOP' | 'PASSIVE' | 'TRUNCATE' = 'TRUNCATE'): {
+    busy: number;
+    log: number;
+    checkpointed: number;
+  } | null {
+    if (!this.sqlite) return null;
+    return this.sqlite.pragmaWalCheckpoint(mode);
+  }
+
+  public detectNetworkFilesystem(): string | null {
+    if (process.platform !== 'linux') return null;
+    try {
+      const mounts = fs.readFileSync('/proc/mounts', 'utf8').split('\n');
+      const target = path.resolve(this.baseDir);
+      let bestMount = '';
+      let bestType = '';
+      for (const line of mounts) {
+        if (!line) continue;
+        const parts = line.split(' ');
+        const mountPoint = parts[1];
+        const fsType = parts[2]?.toLowerCase() ?? '';
+        if (!mountPoint || !fsType) continue;
+        if (
+          (target === mountPoint || target.startsWith(mountPoint === '/' ? '/' : `${mountPoint}/`)) &&
+          mountPoint.length >= bestMount.length
+        ) {
+          bestMount = mountPoint;
+          bestType = fsType;
+        }
+      }
+      if (/^(nfs|nfs4|cifs|smbfs|smb|fuse\.sshfs|9p)$/.test(bestType)) {
+        return bestType;
+      }
+    } catch {
+      // ignore on restricted procfs
+    }
+    return null;
   }
 
   public getSqlitePath(): string {
@@ -543,6 +596,37 @@ export class StorageService extends Service {
 
   public markDealCompleted(dealId: string): void {
     this.idempotency.markDealCompleted(dealId);
+  }
+
+  public claimOperationIntent(
+    opType: string,
+    externalId: string,
+    leaseEpoch: number,
+    detail = '',
+  ): 'claimed' | 'already_completed' | 'in_flight' {
+    return this.idempotency.claimIntent(opType, externalId, leaseEpoch, detail);
+  }
+
+  public completeOperationIntent(
+    opType: string,
+    externalId: string,
+    leaseEpoch: number,
+    detail = '',
+  ): boolean {
+    return this.idempotency.completeIntent(opType, externalId, leaseEpoch, detail);
+  }
+
+  public failOperationIntent(
+    opType: string,
+    externalId: string,
+    leaseEpoch: number,
+    detail = '',
+  ): boolean {
+    return this.idempotency.failIntent(opType, externalId, leaseEpoch, detail);
+  }
+
+  public getOperationIntent(opType: string, externalId: string) {
+    return this.idempotency.getIntent(opType, externalId);
   }
 
   public setConfig(config: BotConfig): BotConfig {

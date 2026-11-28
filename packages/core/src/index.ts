@@ -18,6 +18,7 @@ export * from './config/credentials-store.js';
 export * from './config/profile-loader.js';
 export * from './config/yaml-config-manager.js';
 export * from './config/config-watcher.js';
+export * from './config/config-schema-meta.js';
 
 export * from './storage/json-store-repository.js';
 export * from './storage/idempotency-ledger.js';
@@ -36,6 +37,7 @@ export * from './services/scheduler.js';
 export * from './services/backup.js';
 export * from './services/plugin-sandbox.js';
 export * from './services/plugin-verifier.js';
+export * from './services/plugin-ipc.js';
 export * from './services/plugin-manager.js';
 export * from './services/plugin-integrity.js';
 export * from './services/boot-report.js';

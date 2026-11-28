@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import { SqliteKeyValueBackend } from '../storage/sqlite-backend.js';
 
 export interface BackupEntry {
   relativePath: string;
@@ -98,11 +100,25 @@ export class BackupService {
     const files: BackupEntry[] = [];
     for (const relPath of [...new Set(relFiles)].sort()) {
       if (!includeCredentials && CREDENTIAL_FILES.has(relPath)) continue;
-      // Skip volatile SQLite WAL/SHM sidecars if SQLite is active; include main .sqlite
+      // Skip volatile SQLite WAL/SHM sidecars; snapshot the live DB cleanly via VACUUM INTO + integrity_check.
       if (relPath.endsWith('-wal') || relPath.endsWith('-shm')) continue;
       const absPath = path.resolve(baseDir, relPath);
       if (!fs.existsSync(absPath)) continue;
-      const raw = fs.readFileSync(absPath);
+
+      let raw: Buffer;
+      if (relPath.endsWith('.sqlite')) {
+        const snapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pkh-sqlite-snap-'));
+        try {
+          const snapPath = path.join(snapDir, 'snapshot.sqlite');
+          SqliteKeyValueBackend.createVerifiedSnapshot(absPath, snapPath);
+          raw = fs.readFileSync(snapPath);
+        } finally {
+          fs.rmSync(snapDir, { recursive: true, force: true });
+        }
+      } else {
+        raw = fs.readFileSync(absPath);
+      }
+
       files.push({
         relativePath: relPath,
         sha256: sha256Buffer(raw),
@@ -190,6 +206,36 @@ export class BackupService {
       restoredFiles,
       skippedCredentials,
       verifiedCount: decoded.length,
+    };
+  }
+
+  /**
+   * Verifies archive integrity and every entry's SHA-256 without writing to disk.
+   */
+  public static verifyBackupArchive(archivePath: string): {
+    ok: boolean;
+    fileCount: number;
+    includesCredentials: boolean;
+  } {
+    const resolved = path.resolve(archivePath);
+    const raw = zlib.gunzipSync(fs.readFileSync(resolved));
+    const payload = JSON.parse(raw.toString('utf8')) as Partial<BackupArchivePayload>;
+    if (payload.format !== 'pkh-backup' || payload.version !== 1 || !Array.isArray(payload.files)) {
+      throw new Error('Неподдерживаемый или повреждённый формат архива pkh-backup');
+    }
+    for (const entry of payload.files) {
+      if (!isSafeRelativePath(entry.relativePath)) {
+        throw new Error(`Небезопасный путь в архиве: ${entry.relativePath}`);
+      }
+      const buf = Buffer.from(entry.content, 'base64');
+      if (sha256Buffer(buf) !== entry.sha256) {
+        throw new Error(`Нарушена контрольная сумма файла ${entry.relativePath}`);
+      }
+    }
+    return {
+      ok: true,
+      fileCount: payload.files.length,
+      includesCredentials: Boolean(payload.includesCredentials),
     };
   }
 }

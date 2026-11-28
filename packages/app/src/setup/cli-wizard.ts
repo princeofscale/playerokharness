@@ -17,7 +17,8 @@ import {
   type SetupMode,
   type SetupPresetId,
 } from './presets.js';
-import { SetupConnectionTester } from './connection-tester.js';
+import { buildAntibotOptions } from './antibot-options.js';
+import { bypassProviderLabel, SetupConnectionTester } from './connection-tester.js';
 import { WebSetupServer } from './web-setup-server.js';
 
 export interface SetupWizardOptions {
@@ -190,11 +191,12 @@ export class SetupWizard {
         }
         if (wantCheck) {
           const spin = p.spinner();
-          spin.start('Проверяю cookies через PlayerOK GraphQL...');
+          spin.start('Проверяю cookies через PlayerOK GraphQL (при 403 — цепочка antibot)...');
+          const antibot = buildAntibotOptions(current.playerok.api);
           const probe = await SetupConnectionTester.testPlayerokCookies({
             cookies: effectiveCookies,
             proxy: current.playerok.api.proxy,
-            userAgent: current.playerok.api.user_agent,
+            antibot,
           });
           spin.stop(
             probe.ok
@@ -202,6 +204,11 @@ export class SetupWizard {
               : pc.yellow(`Проверка не пройдена (${probe.status}, ${probe.latencyMs} мс)`),
           );
           p.log.message(`${probe.message}${probe.hint ? `\n${pc.dim(probe.hint)}` : ''}`);
+          if (probe.bypass) {
+            p.log.success(
+              `DDoS-Guard обойдён через ${bypassProviderLabel(probe.bypass)}${probe.antibot ? ` (отпечаток ${probe.antibot.impersonate}, +${probe.antibot.latencyMs} мс)` : ''}`,
+            );
+          }
         }
       }
 

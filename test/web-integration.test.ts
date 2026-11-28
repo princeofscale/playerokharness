@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,8 +46,18 @@ describe('createApplication web dashboard wiring', () => {
     expect((await health.json() as { ok: boolean }).ok).toBe(true);
 
     // The overview is token-gated.
-    expect((await fetch(`${base}/`)).status).toBe(401);
-    expect((await fetch(`${base}/?token=integration-token`)).status).toBe(200);
+    const unauthorized = await fetch(`${base}/admin`);
+    expect(unauthorized.status).toBe(401);
+    const overview = await fetch(`${base}/?token=integration-token`);
+    expect(overview.status).toBe(200);
+    for (const response of [overview, unauthorized]) {
+      const html = await response.text();
+      const script = /<script>([\s\S]+?)<\/script>/.exec(html)?.[1];
+      expect(script).toBeTruthy();
+      const hash = createHash('sha256').update(script!).digest('base64');
+      expect(response.headers.get('content-security-policy')).toContain("'sha256-" + hash + "'");
+      expect(html).not.toContain('http-equiv="refresh"');
+    }
 
     await app.stop();
     expect(dashboard?.address).toBeNull();

@@ -6,13 +6,20 @@ on:
   pull_request:
     branches: [main]
 
+# CI только читает репозиторий — токену не нужны права записи.
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22, 24]
+        # 22.13 — фактический минимум: node:sqlite перестал требовать флаг
+        # --experimental-sqlite именно в v22.13.0 (в 23-й ветке — v23.4.0), а
+        # @pkh/core импортирует node:sqlite статически через src/index.ts.
+        node-version: ["22.13", "24"]
 
     steps:
       - name: Checkout repository
@@ -62,3 +69,37 @@ jobs:
           node packages/app/dist/cli.js plugins create smoke-mod --data-dir "$TMPD"
           node packages/app/dist/cli.js start --dry-run --simulate --no-telegram --data-dir "$TMPD"
           rm -rf "$TMPD"
+
+  sidecar:
+    # Python-sidecar pokshield не входит в pnpm-воркспейс и не собирается Node-джобой:
+    # его офлайн-тесты (fake upstream на loopback) гоняются отдельно, иначе регрессии
+    # антибот-обхода (классификатор challenge, ротация профилей, протокол /v1) ловятся
+    # только на живой сети.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10 — заявленный минимум sidecar, 3.12 — версия из рабочего venv.
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: tools/pokshield/requirements.txt
+
+      - name: Install curl_cffi
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r tools/pokshield/requirements.txt
+
+      - name: Verify curl_cffi is importable
+        run: python -c "import curl_cffi; print('curl_cffi', curl_cffi.__version__)"
+
+      - name: Sidecar tests (offline, fake upstream)
+        run: python -m unittest discover -s tools/pokshield/tests -v

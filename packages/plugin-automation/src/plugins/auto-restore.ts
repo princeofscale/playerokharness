@@ -24,6 +24,29 @@ export interface AutoRestoreConfig {
   enableTimer?: boolean;
 }
 
+/** Сделки старше 30 минут не считаются «свежей продажей» для авто-восстановления. */
+const MAX_SOLD_DEAL_AGE_MS = 30 * 60 * 1000;
+/** Истёкшие лоты старше 7 дней не трогаем в автоматическом проходе по таймеру. */
+const MAX_EXPIRED_ITEM_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** После ошибки восстановления истёкшего лота выдерживаем паузу 30 минут, чтобы не спамить. */
+const FAILED_EXPIRED_COOLDOWN_MS = 30 * 60 * 1000;
+
+function isPermanentPublishError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (
+    err.name === 'UnauthorizedError' ||
+    err.name === 'BotCheckDetectedError' ||
+    err.name === 'AccountBlockedError'
+  ) {
+    return true;
+  }
+  const statusCode = (err as { statusCode?: unknown }).statusCode;
+  if (typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429) {
+    return true;
+  }
+  return /Cannot query field|Unknown argument|GraphQL error/i.test(err.message);
+}
+
 /**
  * Отличает полный MyItem от ItemProfile из списка товаров.
  *
@@ -44,6 +67,8 @@ export class AutoRestoreService extends Service {
 
   private readonly log;
   private readonly recreatedItems = new Set<string>();
+  private readonly failedExpiredUntil = new Map<string, number>();
+  private readonly unpublishableWarned = new Set<string>();
   private expiredRestoreInFlight = false;
 
   constructor(ctx: Context, config: AutoRestoreConfig = {}) {
@@ -54,6 +79,18 @@ export class AutoRestoreService extends Service {
       try {
         if (event.deal.user.id === ctx.playerok.account?.id) return;
         if (!ctx.storage.getConfig().playerok.auto_restore_items.sold) return;
+
+        // Защита от старых продаж (например, при ресинхронизации чата или старом событии):
+        // восстанавливаем только свежие сделки, оплаченные недавно.
+        if (event.deal.createdAt) {
+          const dealCreatedMs = Date.parse(event.deal.createdAt);
+          if (!Number.isNaN(dealCreatedMs) && Date.now() - dealCreatedMs > MAX_SOLD_DEAL_AGE_MS) {
+            this.log.info(
+              `Пропущено авто-восстановление старой продажи «${event.deal.item.name}» (сделка #${event.deal.id} от ${event.deal.createdAt})`,
+            );
+            return;
+          }
+        }
 
         // A one-page SOLD scan silently stops working once the shop has more than
         // ~24 sold listings: the just-sold item is simply not on the page. Fetch it
@@ -113,6 +150,7 @@ export class AutoRestoreService extends Service {
       safeInterval(
         ctx,
         async () => {
+          if (!ctx.playerok.account) return;
           if (ctx.storage.getConfig().playerok.auto_restore_items.expired) {
             await this.restoreExpiredItems();
           }
@@ -183,6 +221,7 @@ export class AutoRestoreService extends Service {
     rawPrice: number,
     isPremium: boolean,
     enqueueOnFail = false,
+    itemName?: string,
   ): Promise<{ item: MyItem; status: ItemPriorityStatus }> {
     const cfg = this.ctx.storage.getConfig().playerok.auto_restore_items;
     const statuses = await this.ctx.playerok.getItemPriorityStatuses(itemId, rawPrice);
@@ -202,13 +241,15 @@ export class AutoRestoreService extends Service {
     }
 
     const enqueuePublishFailure = async (statusId: string, err: unknown) => {
-      if (!enqueueOnFail) return;
+      if (!enqueueOnFail || isPermanentPublishError(err)) return;
       const retryQueue = this.ctx.get('retryQueue', false);
       if (!retryQueue) return;
       await retryQueue.enqueue({
         kind: 'publish_item',
-        payload: { itemId, priorityStatusId: statusId },
+        payload: { itemId, itemName, priorityStatusId: statusId },
         dedupeKey: `publish:${itemId}`,
+        maxAttempts: 3,
+        initialDelayMs: 30_000,
         error: err instanceof Error ? err.message : String(err),
       });
     };
@@ -217,11 +258,13 @@ export class AutoRestoreService extends Service {
       const published = await this.ctx.playerok.publishItem(itemId, chosen.id);
       return { item: published, status: chosen };
     } catch (err) {
-      if (chosen.type === PriorityTypes.PREMIUM || !prem || !cfg.premium) {
+      if (chosen.type === PriorityTypes.PREMIUM || !prem || !cfg.premium || isPermanentPublishError(err)) {
         await enqueuePublishFailure(chosen.id, err);
         throw err;
       }
-      this.log.warn(`Не удалось восстановить с бесплатным статусом, пробую премиум`);
+      this.log.warn(
+        `Не удалось восстановить «${itemName || itemId}» с бесплатным статусом, пробую премиум`,
+      );
       try {
         const published = await this.ctx.playerok.publishItem(itemId, prem.id);
         return { item: published, status: prem };
@@ -232,7 +275,10 @@ export class AutoRestoreService extends Service {
     }
   }
 
-  public async restoreItem(itemOrProfile: ItemProfile | MyItem): Promise<boolean> {
+  public async restoreItem(
+    itemOrProfile: ItemProfile | MyItem,
+    options: { fromExpiredSweep?: boolean } = {},
+  ): Promise<boolean> {
     const cfg = this.ctx.storage.getConfig().playerok.auto_restore_items;
     if (!this.isRestoreMatched(itemOrProfile)) return false;
 
@@ -256,9 +302,13 @@ export class AutoRestoreService extends Service {
 
       if (shouldRecreate) {
         if (!cfg.recreate) {
-          this.log.warn(`Товар «${item.name}» нельзя перевыставить; включите recreate в настройках`);
+          if (!this.unpublishableWarned.has(item.id)) {
+            this.unpublishableWarned.add(item.id);
+            this.log.warn(`Товар «${item.name}» нельзя перевыставить; включите recreate в настройках`);
+          }
           return false;
         }
+        this.unpublishableWarned.delete(item.id);
         if (this.recreatedItems.has(item.id)) return false;
 
         if (!item.category || !item.obtainingType) {
@@ -295,7 +345,7 @@ export class AutoRestoreService extends Service {
         });
 
         try {
-          const res = await this.publishRestoredItem(draft.id, item.rawPrice, isPremium);
+          const res = await this.publishRestoredItem(draft.id, item.rawPrice, isPremium, false, item.name);
           newItem = res.item;
           chosenStatus = res.status;
         } catch (err) {
@@ -323,7 +373,16 @@ export class AutoRestoreService extends Service {
         if (prepared) {
           await this.ctx.playerok.updateItem(item.id, { dataFields: prepared.fields });
         }
-        const res = await this.publishRestoredItem(item.id, item.rawPrice, isPremium, true);
+        // При периодическом проходе истёкших лотов не кладём ошибки в retryQueue —
+        // иначе при 20+ лотах очередь начинает спамить сотнями повторов по кругу.
+        const enqueueOnFail = !options.fromExpiredSweep;
+        const res = await this.publishRestoredItem(
+          item.id,
+          item.rawPrice,
+          isPremium,
+          enqueueOnFail,
+          item.name,
+        );
         newItem = res.item;
         chosenStatus = res.status;
         if (prepared) {
@@ -331,6 +390,7 @@ export class AutoRestoreService extends Service {
         }
       }
 
+      this.failedExpiredUntil.delete(item.id);
       const premResult = chosenStatus.type === PriorityTypes.PREMIUM;
       this.log.info(
         `Товар «${item.name}» ${shouldRecreate ? 'пересоздан' : 'восстановлен'} (${premResult ? 'премиум' : 'бесплатный'})`,
@@ -361,6 +421,9 @@ export class AutoRestoreService extends Service {
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (options.fromExpiredSweep) {
+        this.failedExpiredUntil.set(itemOrProfile.id, Date.now() + FAILED_EXPIRED_COOLDOWN_MS);
+      }
       this.log.error(`Ошибка при восстановлении товара «${itemOrProfile.name}»: ${message}`);
       auditOnce(this.ctx, {
         action: 'restore.failed',
@@ -390,13 +453,54 @@ export class AutoRestoreService extends Service {
     let restored = 0;
     try {
       const expired = await this.ctx.playerok.getMyItems({ statuses: [ItemStatuses.EXPIRED] });
+      const nowMs = Date.now();
       const seen = new Set<string>();
+      const retryQueue = this.ctx.get('retryQueue', false);
+      const queuedPublishIds = new Set(
+        (retryQueue?.list() ?? [])
+          .filter((t) => t.kind === 'publish_item' && t.dedupeKey?.startsWith('publish:'))
+          .map((t) => t.dedupeKey!.slice('publish:'.length)),
+      );
+
+      let skippedOld = 0;
+      let skippedCooldown = 0;
+
       for (const item of expired) {
+        // Если опцию выключили прямо во время прохода — немедленно останавливаемся.
+        if (!this.ctx.storage.getConfig().playerok.auto_restore_items.expired) {
+          this.log.info('Восстановление истёкших товаров остановлено (выключено в настройках)');
+          break;
+        }
         if (seen.has(item.id)) continue;
         seen.add(item.id);
-        if (await this.restoreItem(item)) {
+
+        if (queuedPublishIds.has(item.id)) {
+          skippedCooldown += 1;
+          continue;
+        }
+        if ((this.failedExpiredUntil.get(item.id) ?? 0) > nowMs) {
+          skippedCooldown += 1;
+          continue;
+        }
+
+        const ageStamp = item.statusExpirationDate || item.updatedAt;
+        if (ageStamp) {
+          const ts = Date.parse(ageStamp);
+          if (!Number.isNaN(ts) && nowMs - ts > MAX_EXPIRED_ITEM_AGE_MS) {
+            skippedOld += 1;
+            continue;
+          }
+        }
+
+        if (await this.restoreItem(item, { fromExpiredSweep: true })) {
           restored += 1;
         }
+      }
+
+      if (restored > 0 || skippedOld > 0) {
+        this.log.info(
+          `Истёкшие товары: восстановлено ${restored} из ${seen.size}${skippedOld > 0 ? `, пропущено архивных (>7 дн.): ${skippedOld}` : ''}${skippedCooldown > 0 ? `, на паузе после ошибки: ${skippedCooldown}` : ''}`,
+        );
       }
     } catch (err) {
       this.log.error(`Ошибка при восстановлении истёкших товаров: ${err instanceof Error ? err.message : String(err)}`);
