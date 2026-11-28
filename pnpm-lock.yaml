@@ -249,8 +249,8 @@ importers:
         specifier: ^0.2.2
         version: 0.2.2
       cordis:
-        specifier: 4.0.0-rc.13
-        version: 4.0.0-rc.13
+        specifier: 4.0.0-rc.14
+        version: 4.0.0-rc.14
       picocolors:
         specifier: ^1.1.1
         version: 1.1.1
@@ -261,8 +261,8 @@ importers:
   packages/core:
     dependencies:
       cordis:
-        specifier: 4.0.0-rc.13
-        version: 4.0.0-rc.13
+        specifier: 4.0.0-rc.14
+        version: 4.0.0-rc.14
       croner:
         specifier: ^11.0.1
         version: 11.0.1
@@ -282,8 +282,8 @@ importers:
         specifier: workspace:*
         version: link:../core
       cordis:
-        specifier: 4.0.0-rc.13
-        version: 4.0.0-rc.13
+        specifier: 4.0.0-rc.14
+        version: 4.0.0-rc.14
       https-proxy-agent:
         specifier: ^9.1.0
         version: 9.1.0
@@ -307,8 +307,8 @@ importers:
         specifier: workspace:*
         version: link:../core
       cordis:
-        specifier: 4.0.0-rc.13
-        version: 4.0.0-rc.13
+        specifier: 4.0.0-rc.14
+        version: 4.0.0-rc.14
 
   packages/plugin-automation:
     dependencies:
@@ -322,8 +322,8 @@ importers:
         specifier: workspace:*
         version: link:../plugin-retry-queue
       cordis:
-        specifier: 4.0.0-rc.13
-        version: 4.0.0-rc.13
+        specifier: 4.0.0-rc.14
+        version: 4.0.0-rc.14
 
   packages/plugin-retry-queue:
     dependencies:
@@ -334,8 +334,8 @@ importers:
         specifier: workspace:*
         version: link:../core
       cordis:
-        specifier: 4.0.0-rc.13
-        version: 4.0.0-rc.13
+        specifier: 4.0.0-rc.14
+        version: 4.0.0-rc.14
       zod:
         specifier: ^4.0.0
         version: 4.6.7
@@ -361,8 +361,8 @@ importers:
         specifier: workspace:*
         version: link:../plugin-retry-queue
       cordis:
-        specifier: 4.0.0-rc.13
-        version: 4.0.0-rc.13
+        specifier: 4.0.0-rc.14
+        version: 4.0.0-rc.14
       grammy:
         specifier: ^1.36.0
         version: 1.48.0
@@ -379,8 +379,8 @@ importers:
         specifier: workspace:*
         version: link:../core
       cordis:
-        specifier: 4.0.0-rc.13
-        version: 4.0.0-rc.13
+        specifier: 4.0.0-rc.14
+        version: 4.0.0-rc.14
 
 packages:
 
@@ -979,14 +979,14 @@ packages:
   citty@0.2.2:
     resolution: {integrity: sha512-+6vJA3L98yv+IdfKGZHBNiGW5KHn22e/JwID0Strsz8h4S/csAu/OuICwxrg44k5MRiZHWIo8XXuJgQTriRP4w==}
 
-  cordis@4.0.0-rc.13:
-    resolution: {integrity: sha512-rYsquBfrd1U8HuaDr/1TYpdnHiuy5X2oEWJbfEveIZwysfjg3vTXJWKvTPlaPtt2VeFsAJIrzHZnymONyOr3PA==}
+  cordis@4.0.0-rc.14:
+    resolution: {integrity: sha512-h1b8/ry9ItAYygTPMTew4GLsV1JYEbrUGG5KUL7YGQJfa3MqGCnbMY3kMFx4yx4Waj3PWRDhGLD4ei84w0KfGg==}
     hasBin: true
     peerDependencies:
-      '@cordisjs/fs': ^2.0.0-rc.0
-      '@cordisjs/fs-node': ^0.1.0
-      '@cordisjs/include': ^2.0.0-rc.0
-      '@cordisjs/loader': ^1.0.0-rc.10
+      '@cordisjs/fs': ^2.0.0-rc.1
+      '@cordisjs/fs-node': ^1.0.0-rc.0
+      '@cordisjs/include': ^2.0.0-rc.1
+      '@cordisjs/loader': ^1.0.0-rc.11
     peerDependenciesMeta:
       '@cordisjs/fs':
         optional: true
@@ -2121,7 +2121,7 @@ snapshots:
 
   citty@0.2.2: {}
 
-  cordis@4.0.0-rc.13:
+  cordis@4.0.0-rc.14:
     dependencies:
       '@standard-schema/spec': 1.1.0
       cosmokit: 1.8.1
