@@ -5,6 +5,7 @@ import type { Logger } from 'cordis';
 import { type Context, Service, VERSION } from '@pkh/core';
 import { WebAdminController } from './admin-controller.js';
 import { renderAdminPanel } from './admin-render.js';
+import { renderChatsPage } from './chats-render.js';
 import {
   ACCESS_TOKEN_TTL_MS,
   isLoopbackHost,
@@ -18,6 +19,7 @@ import {
   renderAnalytics,
   renderAudit,
   renderDeals,
+  renderExtensionPage,
   renderLogs,
   renderNotFound,
   renderOverview,
@@ -78,6 +80,25 @@ function resolveSecureCookie(configValue?: boolean): boolean {
   return env === '1' || env === 'true' || env === 'yes' || env === 'on';
 }
 
+function parsePeriodDays(raw: string | null): number {
+  const clean = (raw ?? '').trim().toLowerCase();
+  if (clean === '7' || clean === '7d') return 7;
+  if (clean === '30' || clean === '30d') return 30;
+  if (clean === '90' || clean === '90d') return 90;
+  return 14;
+}
+
+function parseDealsQuery(url: URL): { page: number; pageSize?: number; q: string; status: string } {
+  const pageRaw = Number(url.searchParams.get('page') ?? '1');
+  const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.trunc(pageRaw) : 1;
+  const sizeRaw = url.searchParams.get('pageSize');
+  const sizeNum = sizeRaw !== null ? Number(sizeRaw) : Number.NaN;
+  const pageSize = Number.isFinite(sizeNum) && sizeNum >= 5 ? Math.trunc(sizeNum) : undefined;
+  const q = url.searchParams.get('q') ?? '';
+  const status = url.searchParams.get('status') ?? '';
+  return { page, pageSize, q, status };
+}
+
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -103,8 +124,8 @@ function applySecurityHeaders(res: ServerResponse, scriptNonce?: string): void {
   res.setHeader(
     'Content-Security-Policy',
     scriptNonce
-      ? `default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src ${THEME_SCRIPT_SOURCE} 'nonce-${scriptNonce}'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types 'none'`
-      : `default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src ${THEME_SCRIPT_SOURCE}; connect-src 'self'`,
+      ? `default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; script-src ${THEME_SCRIPT_SOURCE} 'nonce-${scriptNonce}'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types 'none'`
+      : `default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; script-src ${THEME_SCRIPT_SOURCE}; connect-src 'self'`,
   );
 }
 
@@ -295,6 +316,26 @@ export class WebDashboardService extends Service {
       this.ctx.on('playerok/new-deal', (event) => {
         this.sse.broadcast('playerok/new-deal', event);
       }),
+      this.ctx.on('playerok/new-message', (event) => {
+        this.sse.broadcast('playerok/new-message', {
+          chatId: event.chat.id,
+          username: event.message.user?.username ?? null,
+          text: event.message.text ?? '',
+        });
+      }),
+      this.ctx.on('playerok/deal-has-problem', (event) => {
+        this.sse.broadcast('playerok/deal-has-problem', {
+          chatId: event.chat.id,
+          dealId: event.deal.id,
+        });
+      }),
+      this.ctx.on('playerok/deal-status-changed', (event) => {
+        this.sse.broadcast('playerok/deal-status-changed', {
+          chatId: event.chat.id,
+          dealId: event.deal.id,
+          status: event.deal.status,
+        });
+      }),
       this.ctx.on('notify/log', (payload) => {
         this.sse.broadcast('notify/log', payload);
       }),
@@ -332,6 +373,7 @@ export class WebDashboardService extends Service {
       const isInteractivePage =
         req.method === 'GET' &&
         (url.pathname === '/' ||
+          url.pathname === '/chats' ||
           url.pathname === '/logs' ||
           url.pathname === '/deals' ||
           url.pathname === '/analytics' ||
@@ -394,6 +436,7 @@ export class WebDashboardService extends Service {
     scriptNonce?: string,
   ): Promise<void> {
     const port = this.boundPort ?? this.configuredPort;
+    const navItems = this.collector.listNavItems();
     switch (url.pathname) {
       case '/':
         this.sendHtml(
@@ -402,27 +445,64 @@ export class WebDashboardService extends Service {
           renderOverview(await this.collector.buildOverview(this.host, port), {
             nonce: scriptNonce,
             sseEpoch: this.sse.epoch,
+            navItems,
           }),
         );
         return;
       case '/admin':
         this.sendHtml(res, 200, renderAdminPanel(this.admin.collectState(), scriptNonce ?? ''));
         return;
-      case '/api/admin/state':
-        this.sendJson(res, 200, { ok: true, state: this.admin.collectState() });
-        return;
-      case '/analytics':
+      case '/chats': {
+        const cfg = this.ctx.storage.getConfig();
         this.sendHtml(
           res,
           200,
-          renderAnalytics(this.collector.collectAnalytics(), {
-            nonce: scriptNonce,
+          renderChatsPage({
+            csrfToken: this.admin.csrfToken,
+            nonce: scriptNonce ?? '',
             sseEpoch: this.sse.epoch,
+            navItems,
+            unreadCount: this.admin.collectState().unreadChatsCount,
+            initialFilter: url.searchParams.get('filter') ?? 'all',
+            initialChatId: url.searchParams.get('chatId') ?? '',
+            watermarkEnabled: cfg.playerok.watermark.enabled,
+            keepUnread: cfg.playerok.keep_unread,
           }),
         );
         return;
+      }
+      case '/api/admin/state':
+        this.sendJson(res, 200, { ok: true, state: this.admin.collectState() });
+        return;
+      case '/api/admin/chats': {
+        const result = await this.admin.collectChats(url);
+        this.sendJson(res, result.ok ? 200 : 502, result);
+        return;
+      }
+      case '/api/admin/chats/messages': {
+        const result = await this.admin.collectChatMessages(url);
+        this.sendJson(res, result.ok ? 200 : 400, result);
+        return;
+      }
+      case '/analytics': {
+        const periodDays = parsePeriodDays(url.searchParams.get('period'));
+        this.sendHtml(
+          res,
+          200,
+          renderAnalytics(this.collector.collectAnalytics(periodDays), {
+            nonce: scriptNonce,
+            sseEpoch: this.sse.epoch,
+            navItems,
+          }),
+        );
+        return;
+      }
       case '/deals':
-        this.sendHtml(res, 200, renderDeals(this.collector.collectDeals()));
+        this.sendHtml(
+          res,
+          200,
+          renderDeals(this.collector.collectDeals(parseDealsQuery(url)), { navItems }),
+        );
         return;
       case '/queue':
         this.sendHtml(
@@ -432,6 +512,7 @@ export class WebDashboardService extends Service {
             csrfToken: this.admin.csrfToken,
             nonce: scriptNonce ?? '',
             sseEpoch: this.sse.epoch,
+            navItems,
           }),
         );
         return;
@@ -449,6 +530,7 @@ export class WebDashboardService extends Service {
             q,
             level,
             module,
+            navItems,
           }),
         );
         return;
@@ -464,7 +546,11 @@ export class WebDashboardService extends Service {
         );
         return;
       case '/audit':
-        this.sendHtml(res, 200, renderAudit(this.collector.collectAudit(url)));
+        this.sendHtml(
+          res,
+          200,
+          renderAudit(this.collector.collectAudit(url), { navItems }),
+        );
         return;
       case '/api/audit':
         this.sendJson(res, 200, this.collector.collectAudit(url));
@@ -473,10 +559,10 @@ export class WebDashboardService extends Service {
         this.sendJson(res, 200, { ok: true, ...(await this.collector.buildOverview(this.host, port)) });
         return;
       case '/api/analytics':
-        this.sendJson(res, 200, this.collector.collectAnalytics());
+        this.sendJson(res, 200, this.collector.collectAnalytics(parsePeriodDays(url.searchParams.get('period'))));
         return;
       case '/api/deals':
-        this.sendJson(res, 200, this.collector.collectDeals());
+        this.sendJson(res, 200, this.collector.collectDeals(parseDealsQuery(url)));
         return;
       case '/api/queue':
         this.sendJson(res, 200, this.collector.collectQueue());
@@ -487,8 +573,33 @@ export class WebDashboardService extends Service {
       case '/events':
         this.sse.attachClient(req, res, url);
         return;
-      default:
-        this.sendHtml(res, 404, renderNotFound());
+      default: {
+        if (url.pathname.startsWith('/ext/')) {
+          const parts = url.pathname.slice(5).split('/');
+          if (parts.length === 2 && parts[0] && parts[1]) {
+            try {
+              const pluginId = decodeURIComponent(parts[0]);
+              const id = decodeURIComponent(parts[1]);
+              const page = await this.collector.resolveExtensionPage(pluginId, id);
+              if (page) {
+                this.sendHtml(
+                  res,
+                  200,
+                  renderExtensionPage(page, url.pathname, {
+                    nonce: scriptNonce,
+                    sseEpoch: this.sse.epoch,
+                    navItems,
+                  }),
+                );
+                return;
+              }
+            } catch {
+              // invalid percent encoding -> fall through to 404
+            }
+          }
+        }
+        this.sendHtml(res, 404, renderNotFound({ navItems }));
+      }
     }
   }
 

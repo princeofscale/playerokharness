@@ -269,7 +269,7 @@ describe('End-to-end automation plugins on Cordis 4', () => {
     const w2 = await app.ctx.autoWithdrawal.requestWithdrawal();
     expect(w2.ok).toBe(false);
 
-    // Review event emits notification
+    // Review event emits notification and respects review_ratings filter
     const reviewNotifs: NotificationPayload[] = [];
     app.ctx.on('notify/log', (n) => {
       if (n.eventKey === 'new_review') reviewNotifs.push(n);
@@ -294,6 +294,87 @@ describe('End-to-end automation plugins on Cordis 4', () => {
       },
     });
     expect(reviewNotifs).toHaveLength(1);
+
+    // Restrict review_ratings to [1, 2]: 5-star review is skipped, 2-star review is notified
+    app.ctx.storage.updateConfig((cfg) => {
+      cfg.playerok.notifications.review_ratings = [1, 2];
+    });
+    await mock.emitEvent({
+      type: EventTypes.NEW_REVIEW,
+      chat,
+      timestamp: Date.now(),
+      deal: {
+        id: 'deal-rev-skip',
+        status: ItemDealStatuses.CONFIRMED,
+        user: { id: 'buyer-001', username: 'DemoBuyer' },
+        item,
+        review: {
+          id: 'rev-100',
+          rating: 5,
+          text: 'Пропускаем 5 звезд',
+          createdAt: new Date().toISOString(),
+          creator: { id: 'buyer-001', username: 'DemoBuyer' },
+        },
+      },
+    });
+    expect(reviewNotifs).toHaveLength(1);
+
+    await mock.emitEvent({
+      type: EventTypes.NEW_REVIEW,
+      chat,
+      timestamp: Date.now(),
+      deal: {
+        id: 'deal-rev-2star',
+        status: ItemDealStatuses.CONFIRMED,
+        user: { id: 'buyer-001', username: 'DemoBuyer' },
+        item,
+        review: {
+          id: 'rev-101',
+          rating: 2,
+          text: 'Есть проблема',
+          createdAt: new Date().toISOString(),
+          creator: { id: 'buyer-001', username: 'DemoBuyer' },
+        },
+      },
+    });
+    expect(reviewNotifs).toHaveLength(2);
+
+    // Incoming user message notification forwards images, quick fast-replies, and Mark Read button
+    app.ctx.storage.set('fast_replies', [
+      { name: 'Привет', text: ['Здравствуйте!'] },
+      { name: 'Секунду', text: ['Проверяю заказ'] },
+      { name: 'Готово', text: ['Готово!'] },
+    ]);
+    const userMsgNotifs: NotificationPayload[] = [];
+    app.ctx.on('notify/log', (n) => {
+      if (n.eventKey === 'new_user_message') userMsgNotifs.push(n);
+    });
+    await mock.emitEvent({
+      type: EventTypes.NEW_MESSAGE,
+      chat,
+      timestamp: Date.now(),
+      message: {
+        id: 'msg-img-notif-1',
+        text: 'Вот скриншот',
+        createdAt: new Date().toISOString(),
+        user: { id: 'buyer-001', username: 'DemoBuyer' },
+        images: [{ id: 'file-shot-1', url: 'https://cdn.playerok.com/buyer-shot.png', filename: 'buyer-shot.png' }],
+      },
+    });
+    expect(userMsgNotifs).toHaveLength(1);
+    expect(userMsgNotifs[0]?.images).toEqual([
+      { url: 'https://cdn.playerok.com/buyer-shot.png', filename: 'buyer-shot.png' },
+    ]);
+    const flatCallbacks = (userMsgNotifs[0]?.buttons ?? [])
+      .flat()
+      .map((b) => b.callbackData)
+      .filter(Boolean);
+    expect(flatCallbacks).toContain(`chat:reply:${chat.id}`);
+    expect(flatCallbacks).toContain(`chat:view:${chat.id}`);
+    expect(flatCallbacks).toContain(`chat:fr:${chat.id}:0`);
+    expect(flatCallbacks).toContain(`chat:fr:${chat.id}:1`);
+    expect(flatCallbacks).not.toContain(`chat:fr:${chat.id}:2`);
+    expect(flatCallbacks).toContain(`chat:read:${chat.id}`);
 
     await app.stop();
   });

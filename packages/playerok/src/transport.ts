@@ -146,6 +146,11 @@ export interface PlayerokTransport {
   getChats(count?: number, afterCursor?: string | null): Promise<PaginatedList<Chat>>;
   getChat(chatId: string): Promise<Chat>;
   getChatMessages(chatId: string, count?: number): Promise<ChatMessage[]>;
+  getChatMessagesPage?(
+    chatId: string,
+    count?: number,
+    afterCursor?: string | null,
+  ): Promise<PaginatedList<ChatMessage>>;
   markChatAsRead(chatId: string): Promise<void>;
   sendMessage(params: SendMessageParams): Promise<ChatMessage>;
   downloadFile(url: string): Promise<Buffer>;

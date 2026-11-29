@@ -114,9 +114,15 @@ export class TelegramAccessController {
       this.fsm.clear(userId);
       await gctx.reply('✅ Пароль принят! Вы авторизованы.');
       const playerok = this.ctx.get('playerok', false);
+      const pluginActions = this.ctx.get('extensions', false)?.listTelegramActions() ?? [];
       await this.showView(
         gctx,
-        renderMainMenu(Boolean(playerok?.isDryRun), playerok?.setupProblem ?? null),
+        renderMainMenu(
+          Boolean(playerok?.isDryRun),
+          playerok?.setupProblem ?? null,
+          pluginActions,
+          this.ctx.storage.getConfig().playerok.watermark.enabled,
+        ),
         false,
       );
     } else {

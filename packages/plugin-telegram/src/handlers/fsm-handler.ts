@@ -22,6 +22,7 @@ import {
   renderCommandsList,
   renderConnectionSettings,
   renderDataReplacementDetail,
+  renderDealsList,
   renderDeliveriesList,
   renderDeliveryDetail,
   renderFastRepliesList,
@@ -38,6 +39,7 @@ export interface FsmHandlerDeps {
   getPlayerok: () => Context['playerok'];
   getAutoBump: () => Context['autoBump'] | undefined;
   showView: (gctx: GrammyContext, view: RenderedView, edit?: boolean) => Promise<void>;
+  deleteMessage?: (chatId: number, messageId: number) => Promise<void>;
 }
 
 /**
@@ -76,6 +78,9 @@ export class TelegramFsmHandler {
     switch (pending.kind) {
       case 'reply_chat': {
         const sent = await this.deps.getPlayerok().sendMessage(pending.chatId, text);
+        if (pending.promptChatId !== undefined && pending.promptMessageId !== undefined) {
+          await this.deps.deleteMessage?.(pending.promptChatId, pending.promptMessageId);
+        }
         await gctx.reply(sent ? '✅ Сообщение отправлено в чат.' : '❌ Не удалось отправить сообщение.');
         return;
       }
@@ -304,6 +309,26 @@ export class TelegramFsmHandler {
         } else {
           await showView(gctx, renderConnectionSettings(cfg, Boolean(playerok?.isDryRun)), false);
         }
+        return;
+      }
+      case 'deals_search': {
+        this.deps.fsm.setDealsQuery(userId, text);
+        const playerok = this.deps.ctx.get('playerok', false);
+        const qLower = text.toLowerCase();
+        const allDeals = [];
+        if (playerok?.account) {
+          let cursor: string | null | undefined = null;
+          for (let i = 0; i < 4; i++) {
+            const batch = await playerok.getDeals({ count: 24, afterCursor: cursor });
+            allDeals.push(...batch.items);
+            if (!batch.pageInfo.hasNextPage || !batch.pageInfo.endCursor) break;
+            cursor = batch.pageInfo.endCursor;
+          }
+        }
+        const matched = allDeals.filter((d) =>
+          (d.user?.username ?? '').toLowerCase().includes(qLower),
+        );
+        await showView(gctx, renderDealsList(matched, 'SEARCH', 0, text), false);
         return;
       }
     }

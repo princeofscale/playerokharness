@@ -1,11 +1,17 @@
 import type { Context, Events, Logger } from 'cordis';
 import type { ExternalPluginMeta } from '../types/models.js';
+import type { ChatColorKey } from '../schemas/settings.js';
 import type {
+  ChatActionExtension,
   ChatCommandExtension,
+  ChatDecorationPatch,
+  ChatEnricherExtension,
+  ChatHelperTextExtension,
   DealHookExtension,
   ExtensionRegistryService,
   NotificationChannelExtension,
   TelegramActionExtension,
+  WebNavItemExtension,
   WebWidgetExtension,
 } from '../services/extensions.js';
 import { safeInterval, type SafeIntervalOptions } from '../utils/effects.js';
@@ -115,6 +121,13 @@ export abstract class BasePlugin<TConfig = Record<string, unknown>> {
     return ext ? ext.registerWebWidget(this.ctx, { ...def, pluginId: this.pluginId }) : null;
   }
 
+  protected registerWebNavItem(
+    def: Omit<WebNavItemExtension, 'pluginId'>,
+  ): (() => Promise<void>) | null {
+    const ext = this.getExtensions();
+    return ext ? ext.registerWebNavItem(this.ctx, { ...def, pluginId: this.pluginId }) : null;
+  }
+
   protected registerTelegramAction(
     def: Omit<TelegramActionExtension, 'pluginId'>,
   ): (() => Promise<void>) | null {
@@ -127,5 +140,49 @@ export abstract class BasePlugin<TConfig = Record<string, unknown>> {
   ): (() => Promise<void>) | null {
     const ext = this.getExtensions();
     return ext ? ext.registerNotificationChannel(this.ctx, { ...def, pluginId: this.pluginId }) : null;
+  }
+
+  protected setChatDecoration(
+    chatId: string,
+    patch: ChatDecorationPatch,
+  ): (() => Promise<void>) | null {
+    const ext = this.getExtensions();
+    return ext ? ext.setChatDecoration(this.ctx, chatId, this.pluginId, patch) : null;
+  }
+
+  protected pinChat(chatId: string, pinned = true, reason?: string): (() => Promise<void>) | null {
+    const ext = this.getExtensions();
+    return ext ? ext.pinChat(this.ctx, chatId, this.pluginId, pinned, reason) : null;
+  }
+
+  protected setChatColor(chatId: string, color: ChatColorKey | null): (() => Promise<void>) | null {
+    const ext = this.getExtensions();
+    return ext ? ext.setChatColor(this.ctx, chatId, this.pluginId, color) : null;
+  }
+
+  protected setChatNote(chatId: string, note: string | null): (() => Promise<void>) | null {
+    const ext = this.getExtensions();
+    return ext ? ext.setChatNote(this.ctx, chatId, this.pluginId, note) : null;
+  }
+
+  protected registerChatHelperText(
+    def: Omit<ChatHelperTextExtension, 'pluginId'>,
+  ): (() => Promise<void>) | null {
+    const ext = this.getExtensions();
+    return ext ? ext.registerChatHelperText(this.ctx, { ...def, pluginId: this.pluginId }) : null;
+  }
+
+  protected registerChatEnricher(
+    def: Omit<ChatEnricherExtension, 'pluginId'>,
+  ): (() => Promise<void>) | null {
+    const ext = this.getExtensions();
+    return ext ? ext.registerChatEnricher(this.ctx, { ...def, pluginId: this.pluginId }) : null;
+  }
+
+  protected registerChatAction(
+    def: Omit<ChatActionExtension, 'pluginId'>,
+  ): (() => Promise<void>) | null {
+    const ext = this.getExtensions();
+    return ext ? ext.registerChatAction(this.ctx, { ...def, pluginId: this.pluginId }) : null;
   }
 }

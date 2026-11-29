@@ -186,6 +186,15 @@ export const PKH_CONFIG_FIELD_META: Readonly<Record<string, PkhFieldMeta>> = {
     hotReload: true,
     order: 110,
   },
+  'playerok.keep_unread': {
+    path: 'playerok.keep_unread',
+    uiSection: 'automation',
+    label: 'Оставлять чаты непрочитанными',
+    description: 'В админ-панели чаты будут отображаться прочитанными, а на PlayerOK останутся непрочитанными',
+    control: 'toggle',
+    hotReload: true,
+    order: 112,
+  },
   'playerok.auto_restore_items.sold': {
     path: 'playerok.auto_restore_items.sold',
     uiSection: 'automation',
@@ -239,6 +248,15 @@ export const PKH_CONFIG_FIELD_META: Readonly<Record<string, PkhFieldMeta>> = {
     control: 'toggle',
     hotReload: true,
     order: 170,
+  },
+  'playerok.notifications.review_ratings': {
+    path: 'playerok.notifications.review_ratings',
+    uiSection: 'notifications',
+    label: 'Оценки отзывов для уведомлений',
+    description: 'Список звёзд (1–5), при которых приходят уведомления о новых отзывах',
+    control: 'list',
+    hotReload: true,
+    order: 175,
   },
   'telegram.enabled': {
     path: 'telegram.enabled',

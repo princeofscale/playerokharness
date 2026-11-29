@@ -1,5 +1,12 @@
 import { InlineKeyboard } from 'grammy';
-import { escapeHtml, VERSION, type InlineButton, type SetupProblem } from '@pkh/core';
+import {
+  escapeHtml,
+  VERSION,
+  type InlineButton,
+  type SetupProblem,
+  type TelegramActionExtension,
+} from '@pkh/core';
+import { fitCallback } from '../callbacks.js';
 
 export interface RenderedView {
   text: string;
@@ -70,7 +77,12 @@ export function renderSetupMode(problem: SetupProblem): RenderedView {
   return { text, keyboard: kb };
 }
 
-export function renderMainMenu(dryRun = false, setupProblem: SetupProblem | null = null): RenderedView {
+export function renderMainMenu(
+  dryRun = false,
+  setupProblem: SetupProblem | null = null,
+  pluginActions: readonly TelegramActionExtension[] = [],
+  watermarkEnabled = true,
+): RenderedView {
   const modeBadge = setupProblem
     ? ' <i>(SETUP MODE ⚠️)</i>'
     : dryRun
@@ -93,6 +105,7 @@ export function renderMainMenu(dryRun = false, setupProblem: SetupProblem | null
     .text('🔄 Замена данных', 'dr:list:0').text('💸 Авто-вывод', 'menu:withdrawal').row()
     .text('⚡ Быстрые ответы', 'menu:fast_replies').text('🔔 Уведомления', 'menu:notifications').row()
     .text('🚫 Чёрный список', 'bl:list:0').text('🔧 Прочее', 'menu:other').row()
+    .text(`${boolIcon(watermarkEnabled)} Водяной знак`, 'toggle:main:watermark').row()
     .text('🛜 Соединение и API', 'menu:conn').text('🧙 Мастер', 'wiz:home').row()
     .text('━━━ УПРАВЛЕНИЕ ━━━', 'noop').row()
     .text('👤 Профиль', 'menu:profile').text('📊 Статистика', 'stats:day').row()
@@ -104,5 +117,15 @@ export function renderMainMenu(dryRun = false, setupProblem: SetupProblem | null
     .text('🔁 Очередь повторов', 'menu:retry_queue').text('🔃 Обновления', 'menu:updates').row()
     .text('🔑 Авторизации', 'menu:signed_users').text('🗂 Конфиги', 'menu:configs').row()
     .text('⚙️ Система', 'sys:menu').text('🌐 Открыть дашборд', 'web:open');
+  if (pluginActions.length > 0) {
+    kb.row().text('━━━ ПЛАГИНЫ ━━━', 'noop');
+    for (let i = 0; i < pluginActions.length; i += 2) {
+      kb.row();
+      const left = pluginActions[i];
+      if (left) kb.text(left.label, fitCallback('ext:run', `${left.pluginId}:${left.id}`));
+      const right = pluginActions[i + 1];
+      if (right) kb.text(right.label, fitCallback('ext:run', `${right.pluginId}:${right.id}`));
+    }
+  }
   return { text, keyboard: kb };
 }

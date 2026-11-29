@@ -6,6 +6,7 @@
  * name can never break out of the markup.
  */
 
+import type { WebExtensionPageView } from '@pkh/core';
 import {
   ANALYTICS_TOP_ITEMS,
   type AnalyticsItemView,
@@ -13,7 +14,13 @@ import {
   type AnalyticsView,
 } from './analytics.js';
 import type { AuditEntryView, AuditStatsView, AuditView } from './audit.js';
-import { WEB_UI_CSS, WEB_THEME_INIT, renderWebHeader, renderOperationsNav } from './ui-theme.js';
+import {
+  WEB_UI_CSS,
+  WEB_THEME_INIT,
+  renderWebHeader,
+  renderOperationsNav,
+  type WebNavItemView,
+} from './ui-theme.js';
 
 export interface AccountView {
   id: string;
@@ -27,9 +34,21 @@ export interface DealView {
   id: string;
   itemId: string;
   itemName: string;
+  username?: string | null;
   price: number;
   status: string;
   date: string;
+}
+
+export interface DealsPageView {
+  total: number;
+  totalFiltered?: number;
+  page?: number;
+  pageSize?: number;
+  totalPages?: number;
+  query?: string;
+  status?: string;
+  deals: DealView[];
 }
 
 export interface QueueStatsView {
@@ -59,6 +78,7 @@ export interface QueueTaskView {
 export interface RenderPageOptions {
   nonce?: string;
   sseEpoch?: string;
+  navItems?: readonly WebNavItemView[];
 }
 
 export interface QueueRenderOptions extends RenderPageOptions {
@@ -106,22 +126,22 @@ export interface OverviewView {
 
 
 const API_ENDPOINTS = [
-  { path: '/api/status', note: 'сводка' },
+  { path: '/api/status', note: 'сводка состояния' },
   { path: '/analytics', note: 'аналитика выручки' },
-  { path: '/api/analytics', note: 'аналитика выручки в JSON' },
+  { path: '/api/analytics', note: 'данные аналитики' },
   { path: '/deals', note: 'кэш сделок' },
-  { path: '/api/deals', note: 'кэш сделок в JSON' },
+  { path: '/api/deals', note: 'список сделок' },
   { path: '/api/queue', note: 'очередь повторов' },
   { path: '/audit', note: 'журнал аудита' },
-  { path: '/api/audit', note: 'журнал аудита в JSON' },
+  { path: '/api/audit', note: 'данные аудита' },
   { path: '/metrics', note: 'метрики Prometheus' },
-  { path: '/api/widgets', note: 'виджеты внешних плагинов' },
-  { path: '/events', note: 'поток Server-Sent Events' },
+  { path: '/api/widgets', note: 'виджеты плагинов' },
+  { path: '/events', note: 'поток событий в реальном времени' },
 ] as const;
 
 const API_LIST = `<footer class="read-footer">
   <details class="read-disclosure">
-    <summary>JSON API и служебные адреса</summary>
+    <summary>Служебные адреса и выгрузка данных</summary>
     <ul class="read-endpoints" role="list">${API_ENDPOINTS.map(
       ({ path, note }) => `<li><a href="${path}"><code>${path}</code></a><span>${note}</span></li>`,
     ).join('')}</ul>
@@ -467,10 +487,36 @@ const READ_ONLY_CSS = `
   .read-filter { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
   .read-filter-field { display: grid; flex: 0 1 18rem; gap: .25rem; min-inline-size: 0; max-inline-size: 100%; }
   .read-filter-field label { font-size: .875rem; font-weight: 640; }
-  .read-filter input[type="text"] {
+  .read-filter input[type="text"], .read-filter select {
     inline-size: 100%; min-block-size: 2.5rem; padding: .45rem .65rem;
     color: var(--text); background: var(--surface); border: 1px solid var(--input-border); border-radius: var(--radius);
   }
+  .read-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem; padding-block-start: .5rem; }
+  .read-pager-nav { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+  .an-periods { display: flex; flex-wrap: wrap; gap: .4rem; }
+  .an-period-btn {
+    display: inline-flex; align-items: center; min-block-size: 2.1rem; padding: .3rem .75rem;
+    border: 1px solid var(--input-border); border-radius: 999px; background: var(--surface);
+    color: var(--muted); font-size: .83rem; font-weight: 620; text-decoration: none;
+  }
+  .an-period-btn:hover { color: var(--text); background: var(--subtle); }
+  .an-period-btn[aria-current="page"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
+  .an-chart-wrap { display: grid; gap: .75rem; }
+  .an-chart-frame {
+    padding: .75rem .85rem .45rem; border: 1px solid var(--line); border-radius: var(--radius);
+    background: var(--bg); overflow: hidden;
+  }
+  .read-sparkline { display: block; inline-size: 100%; max-inline-size: 100%; height: auto; color: var(--accent); }
+  .an-chart-grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 3 3; }
+  .an-chart-axis { fill: var(--muted); font-size: 11px; font-family: system-ui, sans-serif; }
+  .an-chart-bar { fill: color-mix(in srgb, var(--accent) 22%, transparent); transition: fill .15s ease; }
+  .an-chart-bar:hover { fill: color-mix(in srgb, var(--accent) 42%, transparent); }
+  .an-chart-area { fill: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .an-chart-dot { fill: var(--surface); stroke: var(--accent); stroke-width: 2; }
+  .an-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .6rem; }
+  .an-kpi { padding: .6rem .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
+  .an-kpi dt { color: var(--muted); font-size: .78rem; }
+  .an-kpi dd { margin: .18rem 0 0; font-size: 1.08rem; font-weight: 680; font-variant-numeric: tabular-nums; }
   .read-footer { margin-block-start: 1.5rem; border-block-start: 1px solid var(--line); }
   .read-disclosure summary { min-block-size: 2.75rem; padding: .6rem .25rem; cursor: pointer; font-size: .875rem; font-weight: 650; }
   .read-disclosure summary:hover { color: var(--accent-ink); }
@@ -526,7 +572,15 @@ function layout(
   active: OperationsKey,
   content: string,
   showApi = true,
-  interactive?: { csrfToken?: string; nonce?: string; sseEpoch?: string; script?: string; extraBody?: string },
+  interactive?: {
+    csrfToken?: string;
+    nonce?: string;
+    sseEpoch?: string;
+    script?: string;
+    extraBody?: string;
+    navItems?: readonly WebNavItemView[];
+    activeHref?: string;
+  },
 ): string {
   const safeNonce = interactive?.nonce ? escapeHtml(interactive.nonce) : '';
   const themeScript = `<script>${WEB_THEME_INIT}</script>`;
@@ -556,7 +610,7 @@ ${themeScript}
 </head>
 <body>
 ${renderWebHeader('operations')}
-<div class="ops-shell">${renderOperationsNav(active)}
+<div class="ops-shell">${renderOperationsNav(active, interactive?.navItems, interactive?.activeHref)}
 <main id="main-content" class="ops-main" tabindex="-1">
 ${content}
 ${showApi ? API_LIST : ''}
@@ -818,7 +872,9 @@ export function renderOverview(view: OverviewView, options: RenderPageOptions = 
   ${renderWidgets(view.widgets)}
 </div>`,
     true,
-    options.nonce ? { nonce: options.nonce, sseEpoch: options.sseEpoch, script: OVERVIEW_CLIENT } : undefined,
+    options.nonce
+      ? { nonce: options.nonce, sseEpoch: options.sseEpoch, script: OVERVIEW_CLIENT, navItems: options.navItems }
+      : { navItems: options.navItems },
   );
 }
 
@@ -912,24 +968,122 @@ function renderTopItems(items: AnalyticsItemView[]): string {
   return `<ul class="bars">${rows}</ul>`;
 }
 
-function renderRevenueSparkline(series: AnalyticsView['dailySeries']): string {
-  if (!series || series.length < 2) return '';
-  const w = 320;
-  const h = 56;
-  const pad = 4;
-  const max = Math.max(1, ...series.map((p) => p.revenue));
-  const stepX = (w - pad * 2) / Math.max(1, series.length - 1);
-  const pts = series
-    .map((p, i) => {
-      const x = Math.round((pad + i * stepX) * 10) / 10;
-      const y = Math.round((h - pad - (p.revenue / max) * (h - pad * 2)) * 10) / 10;
-      return `${x},${y}`;
+const FORECAST_METHOD_LABELS: Record<string, string> = {
+  min_max: 'Мин-макс',
+  sba: 'Метод SBA',
+  tsb: 'Метод TSB',
+  croston: 'Метод Кростона',
+};
+
+function formatForecastMethod(method: string): string {
+  const clean = method.trim().toLowerCase();
+  return FORECAST_METHOD_LABELS[clean] ?? method;
+}
+
+function formatRuDateTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatShortRuDate(yyyyMmDd: string): string {
+  const parts = yyyyMmDd.split('-');
+  if (parts.length !== 3) return yyyyMmDd;
+  const dt = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  if (Number.isNaN(dt.getTime())) return yyyyMmDd;
+  return dt.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }).replace('.', '');
+}
+
+function renderRevenueChart(series: AnalyticsView['dailySeries'], periodDays: number): string {
+  if (!series || series.length === 0) return '';
+  const w = 760;
+  const h = 230;
+  const padL = 64;
+  const padR = 18;
+  const padT = 16;
+  const padB = 30;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const rawMax = Math.max(0, ...series.map((p) => p.revenue));
+  const maxVal = rawMax > 0 ? rawMax * 1.12 : 100;
+  const stepX = series.length > 1 ? plotW / (series.length - 1) : plotW;
+  const barW = Math.max(4, Math.min(26, (plotW / Math.max(1, series.length)) * 0.56));
+
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => {
+    const val = Math.round(maxVal * ratio);
+    const y = Math.round((padT + plotH - ratio * plotH) * 10) / 10;
+    return `<line class="an-chart-grid" x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}"/>
+      <text class="an-chart-axis" x="${padL - 8}" y="${y + 4}" text-anchor="end">${escapeHtml(val.toLocaleString('ru-RU'))} ₽</text>`;
+  });
+
+  const coords = series.map((p, i) => {
+    const x = series.length > 1 ? padL + i * stepX : padL + plotW / 2;
+    const y = padT + plotH - (p.revenue / maxVal) * plotH;
+    return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, point: p };
+  });
+
+  const bars = coords
+    .map(({ x, y, point }) => {
+      const barH = Math.max(1, Math.round((padT + plotH - y) * 10) / 10);
+      const bx = Math.round((x - barW / 2) * 10) / 10;
+      const tip = `${formatShortRuDate(point.date)}: ${formatMoney(point.revenue)} (заказов: ${point.orders})`;
+      return `<rect class="an-chart-bar" x="${bx}" y="${y}" width="${barW}" height="${barH}" rx="2"><title>${escapeHtml(tip)}</title></rect>`;
     })
-    .join(' ');
-  return `<svg class="read-sparkline" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="Динамика выручки за 14 дней"><polyline fill="none" stroke="currentColor" stroke-width="2" points="${pts}"/></svg>`;
+    .join('');
+
+  const linePts = coords.map(({ x, y }) => `${x},${y}`).join(' ');
+  const firstX = coords[0]?.x ?? padL;
+  const lastX = coords[coords.length - 1]?.x ?? padL + plotW;
+  const baseLineY = padT + plotH;
+  const areaPath = `M ${firstX},${baseLineY} L ${coords.map(({ x, y }) => `${x},${y}`).join(' L ')} L ${lastX},${baseLineY} Z`;
+
+  const dots = coords
+    .map(({ x, y, point }) => {
+      const tip = `${formatShortRuDate(point.date)}: ${formatMoney(point.revenue)} (заказов: ${point.orders})`;
+      return `<circle class="an-chart-dot" cx="${x}" cy="${y}" r="3"><title>${escapeHtml(tip)}</title></circle>`;
+    })
+    .join('');
+
+  const labelStep = Math.max(1, Math.ceil(series.length / 7));
+  const xLabels = coords
+    .filter((_, i) => i % labelStep === 0 || i === coords.length - 1)
+    .map(({ x, point }) => `<text class="an-chart-axis" x="${x}" y="${h - 8}" text-anchor="middle">${escapeHtml(formatShortRuDate(point.date))}</text>`)
+    .join('');
+
+  const periodTotal = series.reduce((s, p) => s + p.revenue, 0);
+  const periodOrders = series.reduce((s, p) => s + p.orders, 0);
+  const avgPerDay = series.length > 0 ? periodTotal / series.length : 0;
+  const bestDay = series.reduce((best, cur) => (cur.revenue > best.revenue ? cur : best), series[0]);
+
+  return `<div class="an-chart-wrap">
+    <dl class="an-kpis">
+      <div class="an-kpi"><dt>Выручка за ${escapeHtml(periodDays)} дн.</dt><dd>${escapeHtml(formatMoney(periodTotal))}</dd></div>
+      <div class="an-kpi"><dt>Заказов за период</dt><dd>${escapeHtml(periodOrders)}</dd></div>
+      <div class="an-kpi"><dt>В среднем в день</dt><dd>${escapeHtml(formatMoney(avgPerDay))}</dd></div>
+      <div class="an-kpi"><dt>Лучший день</dt><dd>${bestDay.revenue > 0 ? `${escapeHtml(formatShortRuDate(bestDay.date))} · ${escapeHtml(formatMoney(bestDay.revenue))}` : 'нет данных'}</dd></div>
+    </dl>
+    <div class="an-chart-frame">
+      <svg class="read-sparkline" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="График доходов за ${escapeHtml(periodDays)} дней">
+        ${yTicks.join('')}
+        <path class="an-chart-area" d="${areaPath}"/>
+        ${bars}
+        ${series.length >= 2 ? `<polyline fill="none" stroke="currentColor" stroke-width="2.2" points="${linePts}"/>` : ''}
+        ${series.length <= 35 ? dots : ''}
+        ${xLabels}
+      </svg>
+    </div>
+  </div>`;
 }
 
 export function renderAnalytics(view: AnalyticsView, options: RenderPageOptions = {}): string {
+  const periodDays = view.periodDays ?? 14;
   const periods: Array<{ label: string; totals: AnalyticsTotals }> = [
     { label: 'Сегодня', totals: view.today },
     { label: 'Последние 7 дней', totals: view.last7Days },
@@ -948,16 +1102,23 @@ export function renderAnalytics(view: AnalyticsView, options: RenderPageOptions 
     </tr>`).join(''),
   );
 
+  const periodTabs = [7, 14, 30, 90]
+    .map(
+      (days) =>
+        `<a class="an-period-btn" href="/analytics?period=${days}d"${periodDays === days ? ' aria-current="page"' : ''}>${days} дней</a>`,
+    )
+    .join('');
+
   const financialSection = view.financial
     ? `<section class="read-panel">
         <div class="read-panel-head">
-          <h2 class="read-h2">Финансовый леджер (Realized vs Pending, 30д)</h2>
-          <span class="read-status ${view.financial.reconciliationDrift > 0 ? 'warn' : 'ok'}">Сверка расхождений: ${escapeHtml(view.financial.reconciliationDrift)}</span>
+          <h2 class="read-h2">Финансовый учёт (за ${escapeHtml(periodDays <= 7 ? '7 дней' : periodDays <= 30 ? '30 дней' : 'всё время')})</h2>
+          <span class="read-status ${view.financial.reconciliationDrift > 0 ? 'warn' : 'ok'}">Расхождения сверки: ${escapeHtml(view.financial.reconciliationDrift)}</span>
         </div>
         <dl class="queue-kpi-grid">
-          <div class="queue-kpi-card"><dt>Realized Gross</dt><dd>${escapeHtml(formatMoney(view.financial.realizedGross))}</dd></div>
-          <div class="queue-kpi-card"><dt>Realized Net</dt><dd>${escapeHtml(formatMoney(view.financial.realizedNet))}</dd></div>
-          <div class="queue-kpi-card"><dt>Pending Gross</dt><dd>${escapeHtml(formatMoney(view.financial.pendingGross))}</dd></div>
+          <div class="queue-kpi-card"><dt>Подтверждённая выручка</dt><dd>${escapeHtml(formatMoney(view.financial.realizedGross))}</dd></div>
+          <div class="queue-kpi-card"><dt>Чистая прибыль</dt><dd>${escapeHtml(formatMoney(view.financial.realizedNet))}</dd></div>
+          <div class="queue-kpi-card"><dt>Ожидает подтверждения</dt><dd>${escapeHtml(formatMoney(view.financial.pendingGross))}</dd></div>
           <div class="queue-kpi-card"><dt>Комиссии и возвраты</dt><dd>${escapeHtml(formatMoney(view.financial.fees + view.financial.refunded))}</dd></div>
         </dl>
       </section>`
@@ -966,26 +1127,27 @@ export function renderAnalytics(view: AnalyticsView, options: RenderPageOptions 
   const forecastsSection =
     view.stockForecasts && view.stockForecasts.length > 0
       ? `<section class="read-panel">
-          <h2 class="read-h2">Прогноз исчерпания поштучных ключей (SBA / TSB)</h2>
+          <h2 class="read-h2">Прогноз остатков поштучных товаров</h2>
           ${renderTable(
             'analytics-stock-table',
-            'Прогноз исчерпания запасов',
-            ['Позиция', { label: 'Остаток', className: 'read-num' }, { label: 'Спрос/день', className: 'read-num' }, { label: 'Дней до 0', className: 'read-num' }, { label: 'ROP', className: 'read-num' }, 'Метод / Детали'],
+            'Прогноз остатков товаров',
+            ['Позиция', { label: 'Остаток', className: 'read-num' }, { label: 'Спрос в день', className: 'read-num' }, { label: 'Дней до нуля', className: 'read-num' }, { label: 'Точка заказа', className: 'read-num' }, 'Метод расчёта'],
             view.stockForecasts
               .map((f) => {
                 const popId = `forecast-pop-${f.ruleIndex}`;
                 const daysStr = f.daysToStockout === null ? '∞' : Number(f.daysToStockout).toFixed(1);
+                const methodLabel = formatForecastMethod(f.method);
                 return `<tr>
                   <th scope="row">${escapeHtml(f.label)}</th>
                   <td class="read-num">${escapeHtml(f.onHand)}</td>
                   <td class="read-num">${escapeHtml(Number(f.meanDailyDemand ?? 0).toFixed(2))}</td>
                   <td class="read-num">${escapeHtml(daysStr)}</td>
                   <td class="read-num">${escapeHtml(f.reorderPoint)}</td>
-                  <td><button type="button" class="read-button read-button-sm" popovertarget="${popId}">${escapeHtml(f.method)}</button>
+                  <td><button type="button" class="read-button read-button-sm" popovertarget="${popId}">${escapeHtml(methodLabel)}</button>
                     <div id="${popId}" popover="auto" class="read-popover">
                       <strong>${escapeHtml(f.label)}</strong>
-                      <p>Метод: <code>${escapeHtml(f.method)}</code> · Policy: ${escapeHtml(f.policy ?? 'standard')}</p>
-                      <p>Safety Stock: ${escapeHtml(f.safetyStock)} · ROP: ${escapeHtml(f.reorderPoint)}</p>
+                      <p>Метод расчёта: ${escapeHtml(methodLabel)} · Состояние: ${escapeHtml(f.policy ?? 'в норме')}</p>
+                      <p>Страховой запас: ${escapeHtml(f.safetyStock)} · Точка заказа: ${escapeHtml(f.reorderPoint)}</p>
                     </div>
                   </td>
                 </tr>`;
@@ -995,14 +1157,22 @@ export function renderAnalytics(view: AnalyticsView, options: RenderPageOptions 
         </section>`
       : '';
 
-  return layout('Аналитика', 'analytics', `${pageHead('Аналитика', 'Выручка по данным кэша сделок и целочисленного леджера. Границы периодов определяются часовым поясом сервера.', '/analytics')}
+  return layout('Аналитика', 'analytics', `${pageHead('Аналитика', 'График доходов и статистика по данным кэша сделок и финансового учёта.', `/analytics?period=${periodDays}d`)}
 <div class="read-page">
+  <section class="read-panel">
+    <div class="read-panel-head">
+      <div>
+        <h2 class="read-h2">График доходов за период</h2>
+        <p class="read-muted">Записей в кэше: ${escapeHtml(view.cachedOrders)} · обновлено <time datetime="${escapeHtml(view.generatedAt)}">${escapeHtml(formatRuDateTime(view.generatedAt))}</time></p>
+      </div>
+      <nav class="an-periods" aria-label="Выбор периода графика">${periodTabs}</nav>
+    </div>
+    ${renderRevenueChart(view.dailySeries, periodDays)}
+    ${view.cachedOrders === 0 ? notice('Кэш сделок пуст', 'Нет данных для аналитики.') : ''}
+  </section>
   ${financialSection}
   <section class="read-panel">
     <h2 class="read-h2">Выручка по периодам</h2>
-    <p class="read-muted">Записей в кэше: ${escapeHtml(view.cachedOrders)} · снимок <time datetime="${escapeHtml(view.generatedAt)}">${escapeHtml(view.generatedAt)}</time></p>
-    ${renderRevenueSparkline(view.dailySeries)}
-    ${view.cachedOrders === 0 ? notice('Кэш сделок пуст', 'Нет данных для аналитики.') : ''}
     ${table}
   </section>
   ${forecastsSection}
@@ -1012,7 +1182,7 @@ export function renderAnalytics(view: AnalyticsView, options: RenderPageOptions 
   </section>
 </div>`,
     true,
-    options.nonce ? { nonce: options.nonce, sseEpoch: options.sseEpoch } : undefined,
+    { nonce: options.nonce, sseEpoch: options.sseEpoch, navItems: options.navItems },
   );
 }
 
@@ -1033,28 +1203,103 @@ function dealTone(status: string): Tone {
   }
 }
 
-export function renderDeals(data: { total: number; deals: DealView[] }): string {
+const DEAL_STATUS_RU: Record<string, string> = {
+  PAID: 'Оплачен',
+  PENDING: 'Ожидает',
+  SENT: 'Отправлен',
+  CONFIRMED: 'Подтверждён',
+  CONFIRMED_AUTOMATICALLY: 'Подтверждён авто',
+  ROLLED_BACK: 'Возврат',
+  PROBLEM: 'Проблема (PROBLEM)',
+};
+
+function dealStatusText(status: string): string {
+  return DEAL_STATUS_RU[status] ?? status;
+}
+
+function dealsPageHref(page: number, q: string, status: string, pageSize?: number): string {
+  const params = new URLSearchParams();
+  if (page > 1) params.set('page', String(page));
+  if (pageSize && pageSize !== 100) params.set('pageSize', String(pageSize));
+  if (q) params.set('q', q);
+  if (status && status !== 'ALL') params.set('status', status);
+  const qs = params.toString();
+  return qs ? `/deals?${qs}` : '/deals';
+}
+
+export function renderDeals(data: DealsPageView, options: RenderPageOptions = {}): string {
+  const query = data.query ?? '';
+  const statusFilter = data.status ?? '';
+  const page = data.page ?? 1;
+  const pageSize = data.pageSize ?? 100;
+  const totalPages = data.totalPages ?? 1;
+  const totalFiltered = data.totalFiltered ?? data.total;
+
+  const filterForm = `<form class="read-filter" method="get" action="/deals">
+    <div class="read-filter-field">
+      <label for="deals-q">Поиск по нику, товару или ID</label>
+      <input type="text" id="deals-q" name="q" value="${escapeHtml(query)}" placeholder="Например, ник покупателя или Steam">
+    </div>
+    <div class="read-filter-field">
+      <label for="deals-status">Статус</label>
+      <select id="deals-status" name="status">
+        <option value=""${!statusFilter || statusFilter === 'ALL' ? ' selected' : ''}>Все статусы</option>
+        <option value="PAID"${statusFilter === 'PAID' ? ' selected' : ''}>Оплачен</option>
+        <option value="SENT"${statusFilter === 'SENT' ? ' selected' : ''}>Отправлен</option>
+        <option value="CONFIRMED"${statusFilter === 'CONFIRMED' ? ' selected' : ''}>Подтверждён</option>
+        <option value="PROBLEM"${statusFilter === 'PROBLEM' ? ' selected' : ''}>Проблема</option>
+        <option value="ROLLED_BACK"${statusFilter === 'ROLLED_BACK' ? ' selected' : ''}>Возврат</option>
+      </select>
+    </div>
+    <div class="read-filter-field">
+      <label for="deals-size">На странице</label>
+      <select id="deals-size" name="pageSize">
+        <option value="25"${pageSize === 25 ? ' selected' : ''}>25</option>
+        <option value="50"${pageSize === 50 ? ' selected' : ''}>50</option>
+        <option value="100"${pageSize === 100 ? ' selected' : ''}>100</option>
+      </select>
+    </div>
+    <button type="submit" class="read-button read-button-primary">Найти</button>
+    ${query || statusFilter || pageSize !== 100 ? '<a class="read-button" href="/deals">Сбросить</a>' : ''}
+  </form>`;
+
   const table = data.deals.length === 0
-    ? notice('Кэш сделок пуст')
+    ? notice(data.total === 0 ? 'Кэш сделок пуст' : 'Сделки не найдены', data.total > 0 ? 'Попробуйте изменить поисковый запрос или фильтр статуса.' : undefined)
     : renderTable(
       'deals-table',
       'Последние сделки из кэша',
-      [{ label: 'Товар', className: 'read-long' }, 'Статус', { label: 'Цена, ₽', className: 'read-num' }, 'Дата', 'ID сделки'],
+      [{ label: 'Товар', className: 'read-long' }, 'Покупатель', 'Статус', { label: 'Цена, ₽', className: 'read-num' }, 'Дата', 'ID сделки'],
       data.deals.map((deal) => `<tr>
         <th scope="row" class="read-long">${escapeHtml(deal.itemName)}</th>
-        <td>${statusLabel(deal.status, dealTone(deal.status))}</td>
+        <td>${escapeHtml(deal.username || '—')}</td>
+        <td>${statusLabel(dealStatusText(deal.status), dealTone(deal.status))}</td>
         <td class="read-num">${escapeHtml(deal.price)}</td>
-        <td class="read-date">${escapeHtml(deal.date)}</td>
+        <td class="read-date">${escapeHtml(formatRuDateTime(deal.date))}</td>
         <td class="read-id"><code>${escapeHtml(deal.id)}</code></td>
       </tr>`).join(''),
       'wide',
     );
 
-  return layout('Сделки', 'deals', `${pageHead('Сделки', 'Локальный кэш сделок: от новых к старым.', '/deals')}
+  const pager = totalPages > 1
+    ? `<nav class="read-pager" aria-label="Страницы сделок">
+        <span class="read-muted">Страница ${escapeHtml(page)} из ${escapeHtml(totalPages)}</span>
+        <div class="read-pager-nav">
+          ${page > 1 ? `<a class="read-button read-button-sm" href="${escapeHtml(dealsPageHref(page - 1, query, statusFilter, pageSize))}">← Предыдущая</a>` : ''}
+          ${page < totalPages ? `<a class="read-button read-button-sm" href="${escapeHtml(dealsPageHref(page + 1, query, statusFilter, pageSize))}">Следующая →</a>` : ''}
+        </div>
+      </nav>`
+    : '';
+
+  return layout('Сделки', 'deals', `${pageHead('Сделки', 'Локальный кэш сделок: поиск по никам покупателей и перелистывание страниц.', dealsPageHref(page, query, statusFilter, pageSize))}
 <section class="read-panel">
-  <div class="read-panel-head"><h2 class="read-h2">Кэш сделок</h2><p class="read-muted">${escapeHtml(data.deals.length)} из ${escapeHtml(data.total)}</p></div>
+  <div class="read-panel-head"><h2 class="read-h2">Кэш сделок</h2><p class="read-muted">${escapeHtml(data.deals.length)} из ${escapeHtml(totalFiltered)}${totalFiltered !== data.total ? ` (всего: ${escapeHtml(data.total)})` : ''}</p></div>
+  ${filterForm}
   ${table}
-</section>`);
+  ${pager}
+</section>`,
+    true,
+    { navItems: options.navItems },
+  );
 }
 
 const QUEUE_KIND_LABELS: Record<string, string> = {
@@ -1138,7 +1383,7 @@ export function renderQueue(
   const head = pageHead('Очередь', 'Управление отложенными задачами: пауза, запуск, лимиты и удаление.', '/queue');
   if (!data.stats) {
     return layout('Очередь', 'queue', `${head}
-<section class="read-panel"><h2 class="read-h2">Очередь повторов</h2>${notice('Служба очереди повторов не подключена')}</section>`);
+<section class="read-panel"><h2 class="read-h2">Очередь повторов</h2>${notice('Служба очереди повторов не подключена')}</section>`, true, { navItems: options.navItems });
   }
 
   const interactive = Boolean(options.csrfToken && options.nonce);
@@ -1258,8 +1503,9 @@ export function renderQueue(
           sseEpoch: options.sseEpoch,
           script: QUEUE_CLIENT,
           extraBody,
+          navItems: options.navItems,
         }
-      : undefined,
+      : { navItems: options.navItems },
   );
 }
 
@@ -1314,11 +1560,11 @@ function renderAuditFilter(view: AuditView): string {
   </form>`;
 }
 
-export function renderAudit(view: AuditView): string {
+export function renderAudit(view: AuditView, options: RenderPageOptions = {}): string {
   const head = pageHead('Журнал аудита', 'Действия и их исходы: от новых записей к старым.', auditHref(view.limit, view.action));
   if (!view.available) {
     return layout('Аудит', 'audit', `${head}
-<div class="read-panel">${notice('Служба аудита не подключена', 'Записи появятся после подключения службы аудита.')}</div>`);
+<div class="read-panel">${notice('Служба аудита не подключена', 'Записи появятся после подключения службы аудита.')}</div>`, true, { navItems: options.navItems });
   }
   const error = view.error === null
     ? ''
@@ -1338,7 +1584,7 @@ export function renderAudit(view: AuditView): string {
   ${renderAuditFilter(view)}
   ${table}
   ${renderAuditStats(view.stats)}
-</section>`);
+</section>`, true, { navItems: options.navItems });
 }
 
 const LOG_SCOPE_RU: Record<string, string> = {
@@ -1489,8 +1735,60 @@ export function renderLogs(
           sseEpoch: options.sseEpoch,
           script: LOGS_CLIENT,
           extraBody: `<template id="tpl-log-row"><div class="log-row" data-level="info" data-module=""><span class="log-time"></span><span class="log-badge"></span><span class="log-scope"></span><span class="log-msg"></span></div></template>`,
+          navItems: options.navItems,
         }
-      : undefined,
+      : { navItems: options.navItems },
+  );
+}
+
+export function renderExtensionPage(
+  page: WebExtensionPageView,
+  currentHref: string,
+  options: RenderPageOptions = {},
+): string {
+  const metricsHtml = page.metrics && page.metrics.length > 0
+    ? `<dl class="ov-chips">${page.metrics
+        .map(
+          (m) =>
+            `<div class="ov-chip"><dt>${escapeHtml(m.label)}</dt><dd>${escapeHtml(String(m.value))}</dd></div>`,
+        )
+        .join('')}</dl>`
+    : '';
+  const paragraphsHtml = page.paragraphs && page.paragraphs.length > 0
+    ? page.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('')
+    : '';
+  const safeActions = (page.actions ?? []).filter(
+    (a) => a.href.startsWith('/') && !a.href.startsWith('//'),
+  );
+  const actionsHtml = safeActions.length > 0
+    ? `<div class="ov-quick-links">${safeActions
+        .map(
+          (a) =>
+            `<a class="read-button read-button-sm" href="${escapeHtml(a.href)}">${escapeHtml(a.label)}</a>`,
+        )
+        .join('')}</div>`
+    : '';
+
+  return layout(
+    page.title,
+    undefined,
+    `${pageHead(page.title, page.subtitle ?? 'Раздел внешнего плагина', currentHref)}
+<div class="read-page">
+  <section class="read-panel">
+    <h2 class="read-h2">${escapeHtml(page.title)}</h2>
+    ${page.summary ? `<p>${escapeHtml(page.summary)}</p>` : ''}
+    ${metricsHtml}
+    ${paragraphsHtml}
+    ${actionsHtml}
+  </section>
+</div>`,
+    true,
+    {
+      nonce: options.nonce,
+      sseEpoch: options.sseEpoch,
+      navItems: options.navItems,
+      activeHref: currentHref,
+    },
   );
 }
 
@@ -1506,7 +1804,7 @@ export function renderUnauthorized(): string {
 </section>`, false);
 }
 
-export function renderNotFound(): string {
+export function renderNotFound(options: RenderPageOptions = {}): string {
   return layout('404', undefined, `<section class="read-panel read-error-page">
   <div class="ui-page-head">
     <div class="read-error-code">Код 404</div>
@@ -1514,7 +1812,7 @@ export function renderNotFound(): string {
     <p>Проверьте адрес или выберите раздел панели.</p>
   </div>
   <a class="read-button read-button-primary" href="/">К обзору</a>
-</section>`);
+</section>`, true, { navItems: options.navItems });
 }
 
 const QUEUE_CLIENT = String.raw`(() => {

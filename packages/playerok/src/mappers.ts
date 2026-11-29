@@ -40,7 +40,7 @@ export function mapUser(u: UserNode | null | undefined): UserProfile {
     id: String(u?.id ?? ''),
     username: String(u?.username ?? ''),
     role: (u?.role ?? null) as UserTypes | null,
-    avatarUrl: u?.avatarURL ?? null,
+    avatarUrl: u?.avatarURL ?? u?.avatarUrl ?? u?.profile?.avatarURL ?? u?.profile?.avatarUrl ?? null,
     isOnline: Boolean(u?.isOnline),
     isBlocked: Boolean(u?.isBlocked),
     rating: u?.rating ?? null,
@@ -122,6 +122,7 @@ export function mapMessage(m: ChatMessageNode | null | undefined): ChatMessage {
   return {
     id: String(m?.id ?? ''),
     text: m?.text ?? null,
+    event: (m?.event ?? null) as string | null,
     createdAt: String(m?.createdAt ?? new Date().toISOString()),
     isRead: Boolean(m?.isRead),
     user: mapUser(m?.user),

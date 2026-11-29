@@ -169,6 +169,7 @@ export interface ItemDeal {
 export interface ChatMessage {
   id: string;
   text: string | null;
+  event?: string | null;
   createdAt: string;
   isRead?: boolean;
   user: UserProfile;
@@ -256,6 +257,7 @@ export interface NotificationPayload {
   body?: string;
   buttons?: InlineButton[][];
   eventKey?: string;
+  images?: Array<{ url: string; filename?: string | null }>;
 }
 
 export interface SellerCallPayload {

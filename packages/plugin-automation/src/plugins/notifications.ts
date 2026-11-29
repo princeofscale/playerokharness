@@ -1,5 +1,6 @@
 import {
   BasePlugin,
+  ChatTypes,
   escapeHtml,
   ItemDealStatuses,
   type Context,
@@ -69,11 +70,41 @@ export class NotificationsPlugin extends BasePlugin {
       }
       const bodyText = parts.join(' ') || '<i>Без текста</i>';
 
+      const isReadOnlyChannel =
+        event.chat.type === ChatTypes.NOTIFICATIONS ||
+        (Boolean(this.ctx.playerok.account?.systemChatId) &&
+          event.chat.id === this.ctx.playerok.account?.systemChatId);
+      const historyBtn = { text: '📜 Больше сообщений', callbackData: `chat:view:${event.chat.id}` };
+      const readBtn = { text: '✓ Прочитано', callbackData: `chat:read:${event.chat.id}` };
+      const rows = [
+        isReadOnlyChannel
+          ? [historyBtn, readBtn]
+          : [
+              { text: '💬 Ответить', callbackData: `chat:reply:${event.chat.id}` },
+              historyBtn,
+            ],
+      ];
+      if (!isReadOnlyChannel) {
+        const quickReplies = this.ctx.storage
+          .getFastReplies()
+          .slice(0, 2)
+          .map((fr, idx) => ({
+            text: `⚡ ${fr.name.slice(0, 16)}`,
+            callbackData: `chat:fr:${event.chat.id}:${idx}`,
+          }));
+        rows.push([...quickReplies, readBtn]);
+      }
+
+      const images = event.message.images?.length
+        ? event.message.images.map((img) => ({ url: img.url, filename: img.filename ?? null }))
+        : undefined;
+
       await this.emitNotification({
         eventKey: isSystem ? 'new_system_message' : 'new_user_message',
         title: `${blacklisted ? '🚫 ' : ''}💬 Новое сообщение в <a href="https://playerok.com/chats/${event.chat.id}">чате</a>${blacklisted ? ' (покупатель в ЧС)' : ''}`,
         body: `<b>${escapeHtml(event.message.user.username)}:</b> <blockquote>${bodyText}</blockquote>`,
-        buttons: [[{ text: '💬 Ответить', callbackData: `chat:reply:${event.chat.id}` }]],
+        buttons: rows,
+        ...(images ? { images } : {}),
       });
     });
 
@@ -129,6 +160,11 @@ export class NotificationsPlugin extends BasePlugin {
       if (!this.canNotify('new_review') || !event.deal.review) return;
 
       const r = event.deal.review;
+      const cfg = this.ctx.storage.getConfig();
+      const allowedRatings = cfg.playerok.notifications.review_ratings;
+      const rating = Math.round(Number(r.rating ?? 5));
+      if (Array.isArray(allowedRatings) && !allowedRatings.includes(rating)) return;
+
       const text = r.text ? `<blockquote>${escapeHtml(r.text)}</blockquote>` : '<i>Без текста</i>';
       await this.emitNotification({
         eventKey: 'new_review',

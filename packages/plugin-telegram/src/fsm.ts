@@ -6,7 +6,7 @@ export type BindingStoreKey =
 export type BindingBucket = 'included' | 'excluded';
 
 export type PendingInput =
-  | { kind: 'reply_chat'; chatId: string }
+  | { kind: 'reply_chat'; chatId: string; promptChatId?: number; promptMessageId?: number }
   | { kind: 'edit_watermark' }
   | { kind: 'edit_message'; messageKey: string }
   | { kind: 'add_command' }
@@ -25,11 +25,13 @@ export type PendingInput =
   | { kind: 'edit_withdrawal_sbp_phone'; bankId: string }
   | { kind: 'edit_withdrawal_usdt' }
   | { kind: 'edit_conn'; field: 'pl_cookies' | 'pl_proxy' | 'pl_timeout' | 'tg_proxy' | 'tg_api_url' | 'notif_chat_id' | 'tg_password' }
+  | { kind: 'deals_search' }
   | { kind: 'upload_plugin' }
   | { kind: 'auth_password' };
 
 export class InputStateStore {
   private readonly states = new Map<number, PendingInput>();
+  private readonly dealsQueries = new Map<number, string>();
 
   public get(userId: number): PendingInput | undefined {
     return this.states.get(userId);
@@ -41,5 +43,15 @@ export class InputStateStore {
 
   public clear(userId: number): void {
     this.states.delete(userId);
+  }
+
+  public getDealsQuery(userId: number): string {
+    return this.dealsQueries.get(userId) ?? '';
+  }
+
+  public setDealsQuery(userId: number, query: string): void {
+    const clean = query.trim();
+    if (!clean) this.dealsQueries.delete(userId);
+    else this.dealsQueries.set(userId, clean);
   }
 }

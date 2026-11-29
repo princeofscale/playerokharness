@@ -24,11 +24,14 @@ import { appendPager, boolIcon, PAGE_SIZE, paginate, type RenderedView } from '.
 export function renderNotificationsSettings(cfg: BotConfig): RenderedView {
   const n = cfg.playerok.notifications;
   const e = n.events;
+  const ratings = Array.isArray(n.review_ratings) ? n.review_ratings : [1, 2, 3, 4, 5];
+  const activeStars = ratings.length > 0 ? ratings.map((r) => `${r}⭐`).join(', ') : 'Никакие (откл.)';
   const text = [
     '<b>🔔 Настройки уведомлений</b>',
     '',
     `Статус: ${boolIcon(n.enabled)} ${n.enabled ? 'Включены' : 'Выключены'}`,
     `Чат уведомлений: <code>${escapeHtml(String(n.chat_id || 'Личные сообщения владельцев'))}</code>`,
+    `Оценки отзывов: <b>${escapeHtml(activeStars)}</b>`,
   ].join('\n');
 
   const kb = new InlineKeyboard()
@@ -40,6 +43,11 @@ export function renderNotificationsSettings(cfg: BotConfig): RenderedView {
     .text(`${boolIcon(e.deal_status_changed)} Статус сделки`, 'toggle:notif:deal_status_changed').row()
     .text(`${boolIcon(e.new_review)} Отзывы`, 'toggle:notif:new_review')
     .text(`${boolIcon(e.new_problem)} Проблемы`, 'toggle:notif:new_problem').row()
+    .text(`${boolIcon(ratings.includes(1))} 1⭐`, 'toggle:notif_rating:1')
+    .text(`${boolIcon(ratings.includes(2))} 2⭐`, 'toggle:notif_rating:2')
+    .text(`${boolIcon(ratings.includes(3))} 3⭐`, 'toggle:notif_rating:3')
+    .text(`${boolIcon(ratings.includes(4))} 4⭐`, 'toggle:notif_rating:4')
+    .text(`${boolIcon(ratings.includes(5))} 5⭐`, 'toggle:notif_rating:5').row()
     .text(`${boolIcon(e.item_restored)} Восстановление`, 'toggle:notif:item_restored')
     .text(`${boolIcon(e.item_bumped)} Поднятие`, 'toggle:notif:item_bumped').row()
     .text(`${boolIcon(e.withdrawal_requested)} Вывод средств`, 'toggle:notif:withdrawal_requested').row()

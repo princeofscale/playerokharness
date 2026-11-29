@@ -86,6 +86,7 @@ code, kbd, pre { font-family: var(--mono); }
 .ops-nav-label { margin: 0 0 .4rem; padding-inline: .65rem; color: var(--muted); font-size: .6875rem; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; }
 .ops-nav-list { margin: 0; padding: 0; list-style: none; display: grid; gap: .15rem; }
 .ops-nav-link { min-height: 2.625rem; display: flex; align-items: center; gap: .6rem; padding: .45rem .65rem; border-inline-start: 2px solid transparent; border-radius: .25rem; color: var(--muted); font-size: .875rem; line-height: 1.2; text-decoration: none; }
+.ops-nav-badge { margin-inline-start: auto; display: inline-flex; align-items: center; justify-content: center; min-inline-size: 1.2rem; block-size: 1.2rem; padding: 0 .35rem; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: .7rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .ops-nav-link:hover { color: var(--text); background: var(--subtle); }
 .ops-nav-link[aria-current] { color: var(--accent-ink); background: var(--accent-soft); border-inline-start-color: var(--accent); font-weight: 650; }
 .ops-main { min-width: 0; width: 100%; max-width: 86rem; margin-inline: auto; padding: clamp(1.4rem, 3.2vw, 3rem) var(--page-gutter) 3rem; }
@@ -160,6 +161,7 @@ export function renderWebHeader(area: 'setup' | 'operations'): string {
 const OPS_GROUPS = [
   { title: 'Работа', links: [
     ['overview', '/', 'Обзор', '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>'],
+    ['chats', '/chats', 'Чаты', '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9A1.5 1.5 0 0 1 18.5 16H9l-5 4z"/>'],
     ['analytics', '/analytics', 'Аналитика', '<path d="M4 4v16h16M8 16v-4m4 4V9m4 7V6"/>'],
     ['deals', '/deals', 'Сделки', '<path d="M6 4h12v16l-3-2-3 2-3-2-3 2zm3 5h6m-6 4h6"/>'],
     ['queue', '/queue', 'Очередь', '<path d="M4 6h16M4 12h12M4 18h8m4-2 2 2 3-3"/>'],
@@ -174,12 +176,71 @@ const OPS_GROUPS = [
 
 type OperationsPage = typeof OPS_GROUPS[number]['links'][number][0];
 
-export function renderOperationsNav(active?: OperationsPage): string {
-  return '<aside class="ops-sidebar"><nav aria-label="Разделы панели">' + OPS_GROUPS.map(({ title, links }) =>
+export interface WebNavItemView {
+  pluginId: string;
+  id: string;
+  label: string;
+  href: string;
+  icon?: string;
+}
+
+const PLUGIN_NAV_ICONS: Record<string, string> = {
+  transfer: '<path d="M7 10h12l-3-3m1 7H5l3 3"/>',
+  box: '<path d="M12 3 4 7v10l8 4 8-4V7zm0 8 8-4M12 11v10M12 11 4 7"/>',
+  chat: '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9A1.5 1.5 0 0 1 18.5 16H9l-5 4z"/>',
+  sparkles: '<path d="m12 3 1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8zM5 17l.9 2.1L8 20l-2.1.9L5 23l-.9-2.1L2 20l2.1-.9z"/>',
+  sliders: '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--bg)"/><circle cx="15" cy="17" r="2" fill="var(--bg)"/>',
+  list: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  plug: '<path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zm5 8v5"/>',
+};
+
+function escNav(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeNavHref(href: string): string {
+  return href.startsWith('/') && !href.startsWith('//') ? href : '/';
+}
+
+export function renderOperationsNav(
+  active?: OperationsPage,
+  pluginNavItems: readonly WebNavItemView[] = [],
+  activeHref?: string,
+  chatsUnreadCount = 0,
+): string {
+  const groupsHtml = OPS_GROUPS.map(({ title, links }) =>
     '<div class="ops-nav-group"><p class="ops-nav-label">' + title + '</p><ul class="ops-nav-list">' +
-      links.map(([key, href, label, shape]) =>
-        '<li><a class="ops-nav-link" href="' + href + '"' + (key === active ? ' aria-current="page"' : '') + '>' +
-        svg(shape) + '<span>' + label + '</span></a></li>',
-      ).join('') + '</ul></div>',
-  ).join('') + '</nav></aside>';
+      links.map(([key, href, label, shape]) => {
+        const badgeHtml =
+          key === 'chats'
+            ? '<span class="ops-nav-badge" data-nav-chats-unread' +
+              (chatsUnreadCount > 0 ? '' : ' hidden') +
+              '>' +
+              String(chatsUnreadCount) +
+              '</span>'
+            : '';
+        return '<li><a class="ops-nav-link" href="' + href + '"' + (key === active ? ' aria-current="page"' : '') + '>' +
+          svg(shape) + '<span>' + label + '</span>' + badgeHtml + '</a></li>';
+      }).join('') + '</ul></div>',
+  ).join('');
+
+  const pluginGroupHtml = pluginNavItems.length > 0
+    ? '<div class="ops-nav-group"><p class="ops-nav-label">Плагины</p><ul class="ops-nav-list">' +
+      pluginNavItems.map((item) => {
+        const href = safeNavHref(item.href);
+        const shape = PLUGIN_NAV_ICONS[item.icon ?? 'plug'] ?? PLUGIN_NAV_ICONS.plug!;
+        const isCurrent = Boolean(activeHref && activeHref === href);
+        return '<li><a class="ops-nav-link" href="' + escNav(href) + '"' +
+          (isCurrent ? ' aria-current="page"' : '') + '>' +
+          svg(shape) + '<span>' + escNav(item.label) + '</span></a></li>';
+      }).join('') + '</ul></div>'
+    : '';
+
+  return '<aside class="ops-sidebar"><nav aria-label="Разделы панели">' +
+    groupsHtml + pluginGroupHtml + '</nav></aside>';
 }

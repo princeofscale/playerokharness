@@ -225,6 +225,7 @@ export type DealNode = z.infer<typeof dealNodeSchema>;
 const chatMessageCommonShape = {
   id: z.string(),
   text: z.string().nullish(),
+  event: z.string().nullish(),
   createdAt: z.string(),
   isRead: z.boolean().nullish(),
   user: userNodeSchema,

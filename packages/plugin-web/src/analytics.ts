@@ -68,7 +68,9 @@ export interface AnalyticsView {
   allTime: AnalyticsTotals;
   /** Up to {@link ANALYTICS_TOP_ITEMS} items, highest revenue first. */
   topItems: AnalyticsItemView[];
-  /** Daily series (last 14 days) for sparkline rendering. */
+  /** Number of calendar days included in {@link dailySeries}. */
+  periodDays?: number;
+  /** Daily series for chart rendering. */
   dailySeries?: AnalyticsDailyPoint[];
   /** Optional realized vs pending profit & reconciliation breakdown from @pkh/plugin-analytics. */
   financial?: AnalyticsFinancialBreakdown | null;
@@ -119,7 +121,9 @@ function totalsOf(revenue: number, orders: number): AnalyticsTotals {
 export function computeAnalytics(
   orders: Iterable<CachedOrder>,
   now: number = Date.now(),
+  periodDays: number = 14,
 ): AnalyticsView {
+  const safeDays = Math.max(2, Math.min(365, Math.trunc(periodDays || 14)));
   const cutToday = startOfLocalDay(now);
   const cut7 = startOfLocalDayOffset(now, 6);
   const cut30 = startOfLocalDayOffset(now, 29);
@@ -186,8 +190,8 @@ export function computeAnalytics(
     .map((item) => ({ ...item, revenue: round2(item.revenue) }));
 
   const dailyMap = new Map<string, { revenue: number; orders: number }>();
-  for (let d = 13; d >= 0; d -= 1) {
-    const dt = new Date(now - d * 86_400_000);
+  for (let d = safeDays - 1; d >= 0; d -= 1) {
+    const dt = new Date(startOfLocalDayOffset(now, d));
     const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
     dailyMap.set(key, { revenue: 0, orders: 0 });
   }
@@ -216,6 +220,7 @@ export function computeAnalytics(
     last30Days: totalsOf(revenue30, orders30),
     allTime: totalsOf(revenueAll, ordersAll),
     topItems,
+    periodDays: safeDays,
     dailySeries,
   };
 }

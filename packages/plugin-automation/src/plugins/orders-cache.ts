@@ -134,6 +134,7 @@ export class OrdersCachePlugin extends BasePlugin {
       date: event.deal.createdAt ?? new Date().toISOString(),
       item_id: event.deal.item.id,
       item_name: event.deal.item.name,
+      username: event.deal.user.username || undefined,
     };
     await this.ctx.storage.runExclusive('cached_orders', () => {
       this.ctx.storage.update<CachedOrders>('cached_orders', (orders) => {
@@ -156,6 +157,9 @@ export class OrdersCachePlugin extends BasePlugin {
         if (existing) {
           existing.status = resolved.status;
           existing.hasProblem = resolved.hasProblem;
+          if (!existing.username && event.deal.user.username) {
+            existing.username = event.deal.user.username;
+          }
         } else {
           orders[event.deal.id] = {
             id: event.deal.id,
@@ -165,6 +169,7 @@ export class OrdersCachePlugin extends BasePlugin {
             date: event.deal.createdAt ?? new Date().toISOString(),
             item_id: event.deal.item.id,
             item_name: event.deal.item.name,
+            username: event.deal.user.username || undefined,
           };
         }
       });
@@ -178,7 +183,10 @@ export class OrdersCachePlugin extends BasePlugin {
   public async syncOpenOrders(): Promise<number> {
     if (!this.ctx.playerok.account) return 0;
     const cached = this.ctx.storage.getCachedOrders();
-    const updates = new Map<string, { status: string; hasProblem: boolean; price?: number; itemId?: string; itemName?: string; createdAt?: string }>();
+    const updates = new Map<
+      string,
+      { status: string; hasProblem: boolean; price?: number; itemId?: string; itemName?: string; createdAt?: string; username?: string }
+    >();
 
     try {
       const recent = await this.ctx.playerok.transport.getDeals({ count: 24 });
@@ -191,6 +199,7 @@ export class OrdersCachePlugin extends BasePlugin {
           itemId: deal.item.id,
           itemName: deal.item.name,
           createdAt: deal.createdAt ?? undefined,
+          username: deal.user?.username || undefined,
         });
       }
     } catch {
@@ -207,7 +216,11 @@ export class OrdersCachePlugin extends BasePlugin {
       try {
         const deal = await this.ctx.playerok.transport.getDeal(id);
         const resolved = resolveEffectiveDealState(deal);
-        updates.set(deal.id, { status: resolved.status, hasProblem: resolved.hasProblem });
+        updates.set(deal.id, {
+          status: resolved.status,
+          hasProblem: resolved.hasProblem,
+          username: deal.user?.username || undefined,
+        });
       } catch {
         // non-fatal per-deal check
       }
@@ -220,9 +233,15 @@ export class OrdersCachePlugin extends BasePlugin {
         for (const [id, patch] of updates.entries()) {
           const existing = orders[id];
           if (!existing) continue;
-          if (existing.status !== patch.status || Boolean(existing.hasProblem) !== patch.hasProblem) {
+          const needsUsername = !existing.username && Boolean(patch.username);
+          if (
+            existing.status !== patch.status ||
+            Boolean(existing.hasProblem) !== patch.hasProblem ||
+            needsUsername
+          ) {
             existing.status = patch.status;
             existing.hasProblem = patch.hasProblem;
+            if (needsUsername && patch.username) existing.username = patch.username;
             changed += 1;
           }
         }

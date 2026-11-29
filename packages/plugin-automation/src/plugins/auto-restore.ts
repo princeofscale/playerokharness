@@ -48,6 +48,22 @@ function isPermanentPublishError(err: unknown): boolean {
 }
 
 /**
+ * Определяет дату последней активности истёкшего лота.
+ * PlayerOK часто возвращает `statusExpirationDate: null` и `updatedAt: null` у старых
+ * истёкших товаров — в этом случае используем `createdAt`, чтобы архивные лоты прошлых
+ * лет не пытались восстановиться при запуске бота.
+ */
+function isExpiredItemTooOld(
+  item: Pick<ItemProfile, 'statusExpirationDate' | 'updatedAt' | 'createdAt'>,
+  nowMs = Date.now(),
+): boolean {
+  const ageStamp = item.statusExpirationDate || item.updatedAt || item.createdAt;
+  if (!ageStamp) return false;
+  const ts = Date.parse(ageStamp);
+  return !Number.isNaN(ts) && nowMs - ts > MAX_EXPIRED_ITEM_AGE_MS;
+}
+
+/**
  * Отличает полный MyItem от ItemProfile из списка товаров.
  *
  * Проверка «'mayBePublished' in item» не работает: mapItem() в @pkh/adapter всегда
@@ -68,6 +84,7 @@ export class AutoRestoreService extends Service {
   private readonly log;
   private readonly recreatedItems = new Set<string>();
   private readonly failedExpiredUntil = new Map<string, number>();
+  private readonly permanentlyUnrestorable = new Set<string>();
   private readonly unpublishableWarned = new Set<string>();
   private expiredRestoreInFlight = false;
 
@@ -290,6 +307,11 @@ export class AutoRestoreService extends Service {
         ? itemOrProfile
         : await this.ctx.playerok.getItem({ id: itemOrProfile.id });
 
+      if (options.fromExpiredSweep && isExpiredItemTooOld(item)) {
+        this.log.info(`Пропущен архивный истёкший товар «${item.name}» (>7 дн.)`);
+        return false;
+      }
+
       const isPremium = item.priority === PriorityTypes.PREMIUM;
       if (isPremium && !cfg.premium) return false;
       if (!isPremium && !cfg.free) return false;
@@ -422,7 +444,11 @@ export class AutoRestoreService extends Service {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (options.fromExpiredSweep) {
-        this.failedExpiredUntil.set(itemOrProfile.id, Date.now() + FAILED_EXPIRED_COOLDOWN_MS);
+        if (isPermanentPublishError(err)) {
+          this.permanentlyUnrestorable.add(itemOrProfile.id);
+        } else {
+          this.failedExpiredUntil.set(itemOrProfile.id, Date.now() + FAILED_EXPIRED_COOLDOWN_MS);
+        }
       }
       this.log.error(`Ошибка при восстановлении товара «${itemOrProfile.name}»: ${message}`);
       auditOnce(this.ctx, {
@@ -478,18 +504,14 @@ export class AutoRestoreService extends Service {
           skippedCooldown += 1;
           continue;
         }
-        if ((this.failedExpiredUntil.get(item.id) ?? 0) > nowMs) {
+        if (this.permanentlyUnrestorable.has(item.id) || (this.failedExpiredUntil.get(item.id) ?? 0) > nowMs) {
           skippedCooldown += 1;
           continue;
         }
 
-        const ageStamp = item.statusExpirationDate || item.updatedAt;
-        if (ageStamp) {
-          const ts = Date.parse(ageStamp);
-          if (!Number.isNaN(ts) && nowMs - ts > MAX_EXPIRED_ITEM_AGE_MS) {
-            skippedOld += 1;
-            continue;
-          }
+        if (isExpiredItemTooOld(item, nowMs)) {
+          skippedOld += 1;
+          continue;
         }
 
         if (await this.restoreItem(item, { fromExpiredSweep: true })) {

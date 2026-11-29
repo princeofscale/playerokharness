@@ -1,9 +1,10 @@
 import https from 'node:https';
 import { autoRetry } from '@grammyjs/auto-retry';
 import { apiThrottler } from '@grammyjs/transformer-throttler';
-import { Bot, Composer, InlineKeyboard, type Context as GrammyContext } from 'grammy';
+import { Bot, Composer, InlineKeyboard, InputFile, type Context as GrammyContext } from 'grammy';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import {
+  ChatTypes,
   Context,
   escapeHtml,
   isTgTokenValid,
@@ -188,6 +189,7 @@ export class TelegramService extends Service {
   public readonly bot: Bot | null;
   public readonly fsm = new InputStateStore();
   public username: string | null = null;
+  public lastError: string | null = null;
 
   private readonly log;
   private readonly extraComposers = new Set<Composer<GrammyContext>>();
@@ -200,6 +202,10 @@ export class TelegramService extends Service {
   private readonly settingsRouter: TelegramSettingsRouter;
   private readonly setupWizard: TelegramSetupWizardController;
   private running = false;
+
+  public get isRunning(): boolean {
+    return this.running;
+  }
 
   constructor(ctx: Context, config: TelegramServiceConfig = {}) {
     super(ctx, 'telegram');
@@ -217,6 +223,9 @@ export class TelegramService extends Service {
       getPlayerok: () => this.playerok,
       getAutoBump: () => this.autoBump,
       showView: (gctx, view, edit) => this.showView(gctx, view, edit),
+      deleteMessage: async (chatId, messageId) => {
+        await this.bot?.api.deleteMessage(chatId, messageId).catch(() => {});
+      },
     });
     this.systemPanel = new TelegramSystemPanelController(
       ctx,
@@ -319,6 +328,10 @@ export class TelegramService extends Service {
     this.onSetupLaunch = fn;
   }
 
+  public createComposer(): Composer<GrammyContext> {
+    return new Composer<GrammyContext>();
+  }
+
   public addComposer(composer: Composer<GrammyContext>): () => void {
     this.extraComposers.add(composer);
     return () => {
@@ -326,14 +339,28 @@ export class TelegramService extends Service {
     };
   }
 
+  public async sendDocument(
+    chatId: number | string,
+    data: Buffer,
+    filename: string,
+    caption?: string,
+  ): Promise<void> {
+    if (!this.bot) throw new Error('Telegram bot not initialized');
+    await this.bot.api.sendDocument(chatId, new InputFile(data, filename), {
+      ...(caption ? { caption } : {}),
+    });
+  }
+
   public async start(): Promise<void> {
     if (!this.bot || this.running) return;
     this.running = true;
+    this.lastError = null;
 
     // Если инициализация не удалась (неверный токен, недоступный прокси), сервис не должен
     // остаться в состоянии «запущен» — иначе повторный start() и stop() молча ничего не делают.
     const me = await this.bot.api.getMe().catch((err: unknown) => {
       this.running = false;
+      this.lastError = err instanceof Error ? err.message : String(err);
       throw err;
     });
     this.username = me.username ?? null;
@@ -420,8 +447,42 @@ export class TelegramService extends Service {
     const text = payload.body ? `${payload.title}\n\n${payload.body}` : payload.title;
     const replyMarkup = toGrammyKeyboard(payload.buttons);
 
+    let photoBuffer: Buffer | null = null;
+    let photoFilename = 'photo.jpg';
+    const firstImage = payload.images?.[0];
+    if (firstImage?.url && text.length <= 1024) {
+      try {
+        const playerok = this.ctx.get('playerok', false);
+        if (playerok) {
+          photoBuffer = await playerok.downloadFile(firstImage.url);
+          if (firstImage.filename) {
+            photoFilename = firstImage.filename;
+          }
+        }
+      } catch (err) {
+        this.log.warn(
+          `Не удалось скачать изображение для уведомления: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        photoBuffer = null;
+      }
+    }
+
     for (const chatId of targets) {
       try {
+        if (photoBuffer && photoBuffer.byteLength > 0) {
+          try {
+            await this.bot.api.sendPhoto(chatId, new InputFile(photoBuffer, photoFilename), {
+              caption: text,
+              parse_mode: 'HTML',
+              reply_markup: replyMarkup,
+            });
+            continue;
+          } catch (photoErr) {
+            this.log.warn(
+              `Ошибка отправки фото уведомления в ${chatId}, повтор текстом: ${photoErr instanceof Error ? photoErr.message : String(photoErr)}`,
+            );
+          }
+        }
         await this.bot.api.sendMessage(chatId, text, {
           parse_mode: 'HTML',
           reply_markup: replyMarkup,
@@ -565,7 +626,14 @@ export class TelegramService extends Service {
           const problem = this.playerok?.setupProblem ?? null;
           await this.showView(
             gctx,
-            problem ? renderSetupMode(problem) : renderMainMenu(Boolean(this.playerok?.isDryRun), null),
+            problem
+              ? renderSetupMode(problem)
+              : renderMainMenu(
+                  Boolean(this.playerok?.isDryRun),
+                  null,
+                  this.ctx.get('extensions', false)?.listTelegramActions() ?? [],
+                  this.ctx.storage.getConfig().playerok.watermark.enabled,
+                ),
             false,
           );
           return;
@@ -580,7 +648,14 @@ export class TelegramService extends Service {
       const problem = this.playerok?.setupProblem ?? null;
       await this.showView(
         gctx,
-        problem ? renderSetupMode(problem) : renderMainMenu(Boolean(this.playerok?.isDryRun), null),
+        problem
+          ? renderSetupMode(problem)
+          : renderMainMenu(
+              Boolean(this.playerok?.isDryRun),
+              null,
+              this.ctx.get('extensions', false)?.listTelegramActions() ?? [],
+              this.ctx.storage.getConfig().playerok.watermark.enabled,
+            ),
         false,
       );
     });
@@ -638,12 +713,18 @@ export class TelegramService extends Service {
       try {
         await this.handleCallback(gctx, userId, data);
       } catch (err) {
-        await gctx
+        const errMsg = err instanceof Error ? err.message : 'неизвестная ошибка';
+        this.log.warn(`Ошибка обработки кнопки ${data}: ${errMsg}`);
+        const answered = await gctx
           .answerCallbackQuery({
-            text: `Ошибка: ${err instanceof Error ? err.message.slice(0, 120) : 'неизвестная'}`,
+            text: `Ошибка: ${errMsg.slice(0, 120)}`,
             show_alert: true,
           })
-          .catch(() => {});
+          .then(() => true)
+          .catch(() => false);
+        if (!answered) {
+          await gctx.reply(`⚠️ Ошибка: ${escapeHtml(errMsg.slice(0, 300))}`, { parse_mode: 'HTML' }).catch(() => {});
+        }
       }
     });
 
@@ -661,8 +742,14 @@ export class TelegramService extends Service {
         const sent = await this.playerok.sendMessage(pending.chatId, gctx.message.caption || null, {
           images: [{ filename: 'photo.jpg', data: buffer, contentType: 'image/jpeg' }],
         });
+        if (pending.promptChatId !== undefined && pending.promptMessageId !== undefined) {
+          await this.bot?.api.deleteMessage(pending.promptChatId, pending.promptMessageId).catch(() => {});
+        }
         await gctx.reply(sent ? '✅ Изображение отправлено в чат PlayerOK.' : '❌ Не удалось отправить изображение.');
       } catch (err) {
+        if (pending.promptChatId !== undefined && pending.promptMessageId !== undefined) {
+          await this.bot?.api.deleteMessage(pending.promptChatId, pending.promptMessageId).catch(() => {});
+        }
         await gctx.reply(`❌ Ошибка отправки фото: ${err instanceof Error ? err.message : String(err)}`);
       }
     });
@@ -724,6 +811,13 @@ export class TelegramService extends Service {
       const text = gctx.message.text.trim();
       if (text === '/cancel') {
         this.fsm.clear(userId);
+        if (
+          pending.kind === 'reply_chat' &&
+          pending.promptChatId !== undefined &&
+          pending.promptMessageId !== undefined
+        ) {
+          await this.bot?.api.deleteMessage(pending.promptChatId, pending.promptMessageId).catch(() => {});
+        }
         await gctx.reply('Отменено.');
         return;
       }
@@ -844,14 +938,24 @@ export class TelegramService extends Service {
         case 'main':
           return this.showView(
             gctx,
-            renderMainMenu(Boolean(this.playerok?.isDryRun), this.playerok?.setupProblem ?? null),
+            renderMainMenu(
+              Boolean(this.playerok?.isDryRun),
+              this.playerok?.setupProblem ?? null,
+              this.ctx.get('extensions', false)?.listTelegramActions() ?? [],
+              storage.getConfig().playerok.watermark.enabled,
+            ),
           );
         case 'setup':
           return this.showView(
             gctx,
             this.playerok?.setupProblem
               ? renderSetupMode(this.playerok.setupProblem)
-              : renderMainMenu(Boolean(this.playerok?.isDryRun), null),
+              : renderMainMenu(
+                  Boolean(this.playerok?.isDryRun),
+                  null,
+                  this.ctx.get('extensions', false)?.listTelegramActions() ?? [],
+                  this.ctx.storage.getConfig().playerok.watermark.enabled,
+                ),
           );
         case 'notifications':
           return this.showView(gctx, renderNotificationsSettings(storage.getConfig()));
@@ -1023,45 +1127,96 @@ export class TelegramService extends Service {
     }
 
     if (section === 'chats' && arg1 === 'page') {
-      await gctx.answerCallbackQuery();
       const page = Number(arg2) || 0;
-      const list = this.playerok?.account ? (await this.playerok.getChats(48)).items : [];
+      const list = this.playerok?.account ? (await this.playerok.getChats(24)).items : [];
+      await gctx.answerCallbackQuery().catch(() => {});
       return this.showView(gctx, renderChatsList(list, this.playerok?.account?.id, page));
     }
 
     if (section === 'deals') {
-      await gctx.answerCallbackQuery();
       const filter = arg1 || 'ALL';
       const page = Number(arg2) || 0;
+      if (filter === 'search') {
+        this.fsm.set(userId, { kind: 'deals_search' });
+        await gctx.answerCallbackQuery().catch(() => {});
+        await gctx.reply('🔍 Введите никнейм покупателя (или часть ника) для поиска сделок (или /cancel):');
+        return;
+      }
+      if (filter === 'SEARCH') {
+        const searchQuery = this.fsm.getDealsQuery(userId);
+        if (!searchQuery) {
+          this.fsm.set(userId, { kind: 'deals_search' });
+          await gctx.answerCallbackQuery().catch(() => {});
+          await gctx.reply('🔍 Введите никнейм покупателя (или часть ника) для поиска сделок (или /cancel):');
+          return;
+        }
+        const qLower = searchQuery.toLowerCase();
+        const allDeals = [];
+        if (this.playerok?.account) {
+          let cursor: string | null | undefined = null;
+          for (let i = 0; i < 4; i++) {
+            const batch = await this.playerok.getDeals({ count: 24, afterCursor: cursor });
+            allDeals.push(...batch.items);
+            if (!batch.pageInfo.hasNextPage || !batch.pageInfo.endCursor) break;
+            cursor = batch.pageInfo.endCursor;
+          }
+        }
+        const matched = allDeals.filter((d) => (d.user?.username ?? '').toLowerCase().includes(qLower));
+        await gctx.answerCallbackQuery().catch(() => {});
+        return this.showView(gctx, renderDealsList(matched, 'SEARCH', page, searchQuery));
+      }
+      this.fsm.setDealsQuery(userId, '');
       const statuses = filter === 'ALL' ? undefined : [filter as ItemDealStatuses];
-      const list = this.playerok?.account ? (await this.playerok.getDeals({ statuses, count: 48 })).items : [];
+      const list = [];
+      if (this.playerok?.account) {
+        let cursor: string | null | undefined = null;
+        for (let i = 0; i < 2; i++) {
+          const batch = await this.playerok.getDeals({ statuses, count: 24, afterCursor: cursor });
+          list.push(...batch.items);
+          if (!batch.pageInfo.hasNextPage || !batch.pageInfo.endCursor) break;
+          cursor = batch.pageInfo.endCursor;
+        }
+      }
+      await gctx.answerCallbackQuery().catch(() => {});
       return this.showView(gctx, renderDealsList(list, filter, page));
     }
 
     if (section === 'items') {
-      await gctx.answerCallbackQuery();
       const filter = (arg1 || ItemStatuses.APPROVED) as ItemStatuses;
       const page = Number(arg2) || 0;
       const list = this.playerok?.account
         ? await this.playerok.getMyItems({ statuses: [filter], count: 48 })
         : [];
+      await gctx.answerCallbackQuery().catch(() => {});
       return this.showView(gctx, renderItemsList(list, filter, page));
     }
 
     if (section === 'txs' && arg1 === 'page') {
-      await gctx.answerCallbackQuery();
       const page = Number(arg2) || 0;
-      const list = this.playerok?.account ? (await this.playerok.getTransactions(48)).items : [];
+      const list = this.playerok?.account ? (await this.playerok.getTransactions(24)).items : [];
+      await gctx.answerCallbackQuery().catch(() => {});
       return this.showView(gctx, renderTransactionsList(list, page));
     }
 
     if (section === 'reviews') {
-      await gctx.answerCallbackQuery();
       const rating = Number(arg1) || 0;
       const page = Number(arg2) || 0;
-      const list = this.playerok?.account
-        ? (await this.playerok.getReviews({ count: 48, rating: rating || null })).items
-        : [];
+      let list: Awaited<ReturnType<Context['playerok']['getReviews']>>['items'] = [];
+      if (this.playerok?.account) {
+        try {
+          list = (await this.playerok.getReviews({ count: 24, rating: rating || null })).items;
+        } catch (err) {
+          this.log.warn(
+            `Не удалось загрузить отзывы через testimonials (${err instanceof Error ? err.message : String(err)}), пробую через сделки`,
+          );
+          const deals = await this.playerok.getDeals({ count: 24 });
+          list = deals.items
+            .map((d) => d.review)
+            .filter((r): r is NonNullable<typeof r> => r !== null && r !== undefined)
+            .filter((r) => !rating || r.rating === rating);
+        }
+      }
+      await gctx.answerCallbackQuery().catch(() => {});
       return this.showView(gctx, renderReviewsList(list, rating, page));
     }
 
@@ -1094,24 +1249,64 @@ export class TelegramService extends Service {
     }
 
     if (section === 'chat') {
-      if (arg1 === 'view') {
-        const chatId = await this.resolveCallbackValue(gctx, 'chat:view', arg2);
+      if (arg1 === 'view' || arg1 === 'history') {
+        const chatId = await this.resolveCallbackValue(gctx, `chat:${arg1}`, arg2);
         if (!chatId) return;
-        await gctx.answerCallbackQuery();
+        await gctx.answerCallbackQuery().catch(() => {});
         const chat = await this.playerok.getChat(chatId, false);
-        const msgs = await this.playerok.getChatMessages(chatId, 12);
+        const msgs = await this.playerok.getChatMessages(chatId, 20);
+        const acc = this.playerok.account;
+        const isReadOnly =
+          chat.type === ChatTypes.NOTIFICATIONS ||
+          (Boolean(acc?.systemChatId) && chat.id === acc?.systemChatId);
         return this.showView(
           gctx,
-          renderChatDetail(chat, msgs, storage.getFastReplies(), this.playerok.account?.id),
+          renderChatDetail(chat, msgs, storage.getFastReplies(), acc?.id, { isReadOnly }),
         );
+      }
+      if (arg1 === 'cancel_reply') {
+        const prev = this.fsm.get(userId);
+        if (prev?.kind === 'reply_chat') {
+          this.fsm.clear(userId);
+        }
+        await gctx.answerCallbackQuery({ text: 'Отправка отменена' }).catch(() => {});
+        await gctx.deleteMessage().catch(async () => {
+          await gctx.editMessageText('❌ Отправка отменена.').catch(() => {});
+        });
+        return;
+      }
+      if (arg1 === 'read') {
+        const chatId = await this.resolveCallbackValue(gctx, 'chat:read', arg2);
+        if (!chatId) return;
+        const keepUnread = Boolean(storage.getConfig().playerok.keep_unread);
+        if (!keepUnread) {
+          await this.playerok.markChatAsRead(chatId);
+        }
+        await this.ctx.parallel('chat/read', chatId);
+        await gctx
+          .answerCallbackQuery({
+            text: keepUnread
+              ? 'Отмечено прочитанным в панели (на PlayerOK оставлено непрочитанным)'
+              : 'Чат отмечен прочитанным',
+          })
+          .catch(() => {});
+        return;
       }
       if (arg1 === 'reply') {
         const chatId = await this.resolveCallbackValue(gctx, 'chat:reply', arg2);
         if (!chatId) return;
-        this.fsm.set(userId, { kind: 'reply_chat', chatId });
         // The FSM state is set: a failed ack must not swallow the prompt that explains it.
         await gctx.answerCallbackQuery().catch(() => {});
-        await gctx.reply('✏️ Отправьте текст или фото для отправки в чат (или /cancel):');
+        const kb = new InlineKeyboard().text('❌ Отмена', 'chat:cancel_reply');
+        const promptMsg = await gctx.reply('✏️ Отправьте текст или фото для отправки в чат:', {
+          reply_markup: kb,
+        });
+        this.fsm.set(userId, {
+          kind: 'reply_chat',
+          chatId,
+          ...(promptMsg?.chat?.id !== undefined ? { promptChatId: promptMsg.chat.id } : {}),
+          ...(promptMsg?.message_id !== undefined ? { promptMessageId: promptMsg.message_id } : {}),
+        });
         return;
       }
       if (arg1 === 'fr') {
@@ -1201,7 +1396,15 @@ export class TelegramService extends Service {
         if (problem) {
           return this.showView(gctx, renderSetupMode(problem));
         }
-        return this.showView(gctx, renderMainMenu(Boolean(this.playerok?.isDryRun), null));
+        return this.showView(
+          gctx,
+          renderMainMenu(
+            Boolean(this.playerok?.isDryRun),
+            null,
+            this.ctx.get('extensions', false)?.listTelegramActions() ?? [],
+            storage.getConfig().playerok.watermark.enabled,
+          ),
+        );
       }
       if (arg1 === 'refresh_profile') {
         await this.playerok?.refreshAccount();

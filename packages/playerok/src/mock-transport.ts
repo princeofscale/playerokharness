@@ -256,6 +256,25 @@ export class MockPlayerokTransport implements PlayerokTransport {
     return msgs.slice(-count).map((m) => structuredClone(m));
   }
 
+  public async getChatMessagesPage(
+    chatId: string,
+    count = 24,
+    afterCursor?: string | null,
+  ): Promise<PaginatedList<ChatMessage>> {
+    const list = this.messagesByChat.get(chatId) ?? [];
+    const offset = afterCursor ? Math.max(0, Number.parseInt(afterCursor, 10) || 0) : 0;
+    const end = Math.max(0, list.length - offset);
+    const start = Math.max(0, end - count);
+    const slice = list.slice(start, end).reverse().map((m) => structuredClone(m));
+    return {
+      items: slice,
+      pageInfo: {
+        hasNextPage: start > 0,
+        endCursor: start > 0 ? String(offset + slice.length) : null,
+      },
+    };
+  }
+
   public async markChatAsRead(chatId: string): Promise<void> {
     const chat = this.chats.get(chatId);
     if (chat) chat.unreadMessagesCounter = 0;

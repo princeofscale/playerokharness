@@ -50,6 +50,7 @@ describe('Fixes: GraphQL Item fragments, auto-restore, auto-bump, retry-queue & 
   it('skips ancient sold deals and ancient/failing expired items without spamming retryQueue', async () => {
     const dir = makeTempDir();
     const oldExpiredId = '11111111-1111-1111-1111-111111111112';
+    const oldCreatedOnlyId = '11111111-1111-1111-1111-111111111114';
     const recentExpiredId = '11111111-1111-1111-1111-111111111113';
     const mock = new MockPlayerokTransport({
       items: [
@@ -63,6 +64,19 @@ describe('Fixes: GraphQL Item fragments, auto-restore, auto-bump, retry-queue & 
           status: ItemStatuses.EXPIRED,
           mayBePublished: true,
           statusExpirationDate: '2023-11-01T00:00:00.000Z',
+        },
+        {
+          id: oldCreatedOnlyId,
+          slug: 'old-created-only',
+          name: 'Архивный лот без updatedAt 2025',
+          price: 100,
+          rawPrice: 100,
+          priority: PriorityTypes.DEFAULT,
+          status: ItemStatuses.EXPIRED,
+          mayBePublished: true,
+          createdAt: '2025-01-08T18:07:58.084Z',
+          updatedAt: null,
+          statusExpirationDate: null,
         },
         {
           id: recentExpiredId,

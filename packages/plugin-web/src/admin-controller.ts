@@ -3,15 +3,39 @@ import type { IncomingMessage } from 'node:http';
 import type { Logger } from 'cordis';
 import {
   BotConfigSchema,
+  CustomCommandsSchema,
   exportConfigJsonSchema,
+  FastReplySchema,
+  GameCategoryDataFieldTypes,
+  isProxyValid,
+  isTgTokenValid,
+  ItemDealStatuses,
+  ItemStatuses,
   listConfigFieldMeta,
   MessageTemplateSchema,
+  normalizeCustomApiUrl,
   type AutoDeliveryRule,
+  type ChatAdminMetaMap,
   type ConfigProvenanceEntry,
   type Context,
+  type CustomCommandsSettings,
+  type DataField,
+  type FastReply,
   type MessagesSettings,
+  type MyItem,
 } from '@pkh/core';
+import type { BinaryUpload } from '@pkh/adapter';
+import {
+  collectAdminChatDetail,
+  collectAdminChats,
+  invalidateAdminChatCache,
+  isAdminChatReadOnly,
+  isValidChatColor,
+  notifyAdminChatRead,
+  notifyAdminChatSent,
+} from './admin-chats.js';
 import { safeEqual } from './auth.js';
+import type { WebNavItemView } from './ui-theme.js';
 
 export interface AdminPluginItem {
   id: string;
@@ -30,6 +54,27 @@ export interface AdminDeliveryRuleItem {
   hasMessage: boolean;
 }
 
+export interface AdminTelegramConnectionView {
+  enabled: boolean;
+  hasToken: boolean;
+  hasProxy: boolean;
+  customApiUrl: string;
+  hasPassword: boolean;
+  notificationChatId: string;
+  signedUsers: number[];
+  ownerCode: string | null;
+  ownerLink: string | null;
+  botUsername: string | null;
+  botRunning: boolean;
+  lastError: string | null;
+  lockedFields: {
+    enabled?: string;
+    token?: string;
+    proxy?: string;
+    customApiUrl?: string;
+  };
+}
+
 export interface AdminStateSnapshot {
   csrfToken: string;
   plugins: AdminPluginItem[];
@@ -37,8 +82,14 @@ export interface AdminStateSnapshot {
   deliveryRules: AdminDeliveryRuleItem[];
   queue: { pending: number; paused?: number; dead: number; total: number; queuePaused?: boolean } | null;
   toggles: Record<string, boolean>;
+  reviewRatings: number[];
+  navItems: WebNavItemView[];
+  unreadChatsCount: number;
+  telegram: AdminTelegramConnectionView;
   watermark: { enabled: boolean; value: string };
   messages: MessagesSettings;
+  customCommands: CustomCommandsSettings;
+  fastReplies: FastReply[];
   storageBackend: string;
   logFormat: string;
   configSchema?: Record<string, unknown>;
@@ -51,9 +102,36 @@ export interface AdminActionResult {
 }
 
 const MAX_ADMIN_BODY_BYTES = 64 * 1024;
+const MAX_ITEMS_IMPORT_BYTES = 2 * 1024 * 1024;
+const MAX_CHAT_SEND_BYTES = 8 * 1024 * 1024;
+const MAX_ITEM_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_CHAT_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
+const CHAT_ID_PATTERN = /^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{3,31})$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+interface TelegramServiceAdminLike {
+  bot: unknown | null;
+  username: string | null;
+  isRunning?: boolean;
+  lastError?: string | null;
+}
+
+function isCustomApiUrlValid(value: string): boolean {
+  return /^https?:\/\/\S+$/i.test(value);
+}
+
+function isTelegramProxyValid(value: string): boolean {
+  return isProxyValid(value) || /^https?:\/\/\S+$/i.test(value);
+}
+
+function envLockName(envVar: string): string | undefined {
+  return process.env[envVar]?.trim() ? envVar : undefined;
+}
 
 type ToggleKey =
   | 'telegram_enabled'
+  | 'watermark_enabled'
+  | 'keep_unread'
   | 'auto_restore_sold'
   | 'auto_restore_expired'
   | 'auto_complete'
@@ -62,13 +140,13 @@ type ToggleKey =
   | 'notifications'
   | 'strict_plugin_integrity';
 
-function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function readJsonBody(req: IncomingMessage, maxBytes = MAX_ADMIN_BODY_BYTES): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
     req.on('data', (chunk: Buffer) => {
       total += chunk.byteLength;
-      if (total > MAX_ADMIN_BODY_BYTES) {
+      if (total > maxBytes) {
         reject(new Error('Превышен максимальный размер тела запроса'));
         req.destroy();
         return;
@@ -153,6 +231,40 @@ export class WebAdminController {
     return candidate.length > 0 && safeEqual(candidate, this.csrfToken);
   }
 
+  private collectTelegramState(): AdminTelegramConnectionView {
+    const cfg = this.ctx.storage.getConfig();
+    const tgSvc = this.ctx.get('telegram' as keyof Context & string, false) as
+      | TelegramServiceAdminLike
+      | undefined;
+    const access = this.ctx.get('access', false);
+    const signedUsers = access ? access.getSignedUsers() : [...cfg.telegram.bot.signed_users];
+    const botUsername = tgSvc?.username ?? null;
+    const ownerCode = signedUsers.length === 0 && access ? access.getOwnerCode() : null;
+    const ownerLink =
+      ownerCode && botUsername ? `https://t.me/${botUsername}?start=owner_${ownerCode}` : null;
+
+    return {
+      enabled: cfg.telegram.enabled,
+      hasToken: Boolean(cfg.telegram.api.token.trim()),
+      hasProxy: Boolean(cfg.telegram.api.proxy.trim()),
+      customApiUrl: cfg.telegram.api.custom_api_url,
+      hasPassword: Boolean(cfg.telegram.bot.password),
+      notificationChatId: String(cfg.playerok.notifications.chat_id ?? ''),
+      signedUsers,
+      ownerCode,
+      ownerLink,
+      botUsername,
+      botRunning: Boolean(tgSvc?.isRunning),
+      lastError: tgSvc?.lastError ?? null,
+      lockedFields: {
+        enabled: envLockName('PKH_TELEGRAM_ENABLED'),
+        token: envLockName('PKH_TELEGRAM_TOKEN'),
+        proxy: envLockName('PKH_TELEGRAM_PROXY'),
+        customApiUrl: envLockName('PKH_TELEGRAM_API_URL'),
+      },
+    };
+  }
+
   public collectState(): AdminStateSnapshot {
     const cfg = this.ctx.storage.getConfig();
     const plugins: AdminPluginItem[] = this.ctx.plugins.list().map((p) => ({
@@ -205,6 +317,8 @@ export class WebAdminController {
       queue,
       toggles: {
         telegram_enabled: cfg.telegram.enabled,
+        watermark_enabled: cfg.playerok.watermark.enabled,
+        keep_unread: cfg.playerok.keep_unread,
         auto_restore_sold: cfg.playerok.auto_restore_items.sold,
         auto_restore_expired: cfg.playerok.auto_restore_items.expired,
         auto_complete: cfg.playerok.auto_complete_deals.enabled,
@@ -213,11 +327,25 @@ export class WebAdminController {
         notifications: cfg.playerok.notifications.enabled,
         strict_plugin_integrity: cfg.plugins.strict_integrity,
       },
+      reviewRatings: Array.isArray(cfg.playerok.notifications.review_ratings)
+        ? [...cfg.playerok.notifications.review_ratings]
+        : [1, 2, 3, 4, 5],
+      navItems: (this.ctx.get('extensions', false)?.listWebNavItems() ?? []).map((item) => ({
+        pluginId: item.pluginId,
+        id: item.id,
+        label: item.label,
+        href: item.href ?? `/ext/${encodeURIComponent(item.pluginId)}/${encodeURIComponent(item.id)}`,
+        icon: item.icon,
+      })),
+      unreadChatsCount: this.ctx.get('playerok', false)?.account?.unreadChatsCounter ?? 0,
+      telegram: this.collectTelegramState(),
       watermark: {
         enabled: cfg.playerok.watermark.enabled,
         value: cfg.playerok.watermark.value,
       },
       messages: this.ctx.storage.getMessages(),
+      customCommands: this.ctx.storage.getCustomCommands(),
+      fastReplies: this.ctx.storage.getFastReplies(),
       storageBackend: cfg.storage.backend,
       logFormat: cfg.logs.format,
       configSchema: exportConfigJsonSchema(),
@@ -225,10 +353,51 @@ export class WebAdminController {
     };
   }
 
+  public async collectChats(url: URL): Promise<Awaited<ReturnType<typeof collectAdminChats>>> {
+    return collectAdminChats(this.ctx, {
+      q: url.searchParams.get('q') ?? '',
+      filter: url.searchParams.get('filter') ?? 'all',
+      color: url.searchParams.get('color') ?? '',
+      refresh: url.searchParams.get('refresh') === '1',
+      cursor: url.searchParams.get('cursor') ?? '',
+    });
+  }
+
+  public async collectChatMessages(
+    url: URL,
+  ): Promise<Awaited<ReturnType<typeof collectAdminChatDetail>>> {
+    const chatId = (url.searchParams.get('chatId') ?? '').trim();
+    if (!chatId) {
+      return { ok: false, error: 'Не указан идентификатор чата (chatId)' };
+    }
+    const rawCount = Number(url.searchParams.get('count') ?? 24);
+    const count = Number.isFinite(rawCount) ? Math.max(1, Math.min(24, Math.trunc(rawCount))) : 24;
+    const refresh = url.searchParams.get('refresh') === '1';
+    const cursor = (url.searchParams.get('cursor') ?? '').trim();
+    const markRead = url.searchParams.get('markRead') === '1';
+    const detail = await collectAdminChatDetail(this.ctx, chatId, count, refresh, cursor || undefined);
+    if (markRead && detail.ok && detail.chat) {
+      const playerok = this.ctx.get('playerok', false);
+      const keepUnread = this.ctx.storage.getConfig().playerok.keep_unread;
+      if (playerok?.account && !keepUnread && detail.chat.unreadCount > 0) {
+        await playerok.markChatAsRead(chatId).catch(() => {});
+      }
+      notifyAdminChatRead(this.ctx, chatId, true);
+      detail.chat.unreadCount = 0;
+    }
+    return detail;
+  }
+
   public async handlePost(req: IncomingMessage, pathname: string): Promise<AdminActionResult> {
+    const maxBody =
+      pathname === '/api/admin/items/import'
+        ? MAX_ITEMS_IMPORT_BYTES
+        : pathname === '/api/admin/chats/send'
+          ? MAX_CHAT_SEND_BYTES
+          : MAX_ADMIN_BODY_BYTES;
     let body: Record<string, unknown>;
     try {
-      body = await readJsonBody(req);
+      body = await readJsonBody(req, maxBody);
     } catch (err) {
       return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
     }
@@ -758,12 +927,29 @@ export class WebAdminController {
 
     if (pathname === '/api/admin/settings/toggle') {
       const key = typeof body.key === 'string' ? (body.key.trim() as ToggleKey) : '';
+      if (key === 'telegram_enabled' && envLockName('PKH_TELEGRAM_ENABLED')) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: 'Параметр «telegram.enabled» заблокирован переменной окружения PKH_TELEGRAM_ENABLED',
+          },
+        };
+      }
       let nextVal: boolean | null = null;
       this.ctx.storage.updateConfig((cfg) => {
         switch (key) {
           case 'telegram_enabled':
             cfg.telegram.enabled = !cfg.telegram.enabled;
             nextVal = cfg.telegram.enabled;
+            break;
+          case 'watermark_enabled':
+            cfg.playerok.watermark.enabled = !cfg.playerok.watermark.enabled;
+            nextVal = cfg.playerok.watermark.enabled;
+            break;
+          case 'keep_unread':
+            cfg.playerok.keep_unread = !cfg.playerok.keep_unread;
+            nextVal = cfg.playerok.keep_unread;
             break;
           case 'auto_restore_sold':
             cfg.playerok.auto_restore_items.sold = !cfg.playerok.auto_restore_items.sold;
@@ -800,6 +986,9 @@ export class WebAdminController {
       if (nextVal === null) {
         return { status: 400, body: { ok: false, error: `Неизвестный флаг: ${key}` } };
       }
+      if (key === 'telegram_enabled') {
+        await this.ctx.parallel('telegram/reconfigure');
+      }
       this.log.info(`Web Admin: переключён параметр ${key} -> ${String(nextVal)}`);
       audit?.record({
         action: 'admin.settings.toggle',
@@ -807,7 +996,313 @@ export class WebAdminController {
         title: `Настройка ${key}: ${nextVal ? 'вкл' : 'выкл'}`,
         details: { key, value: nextVal },
       });
-      return { status: 200, body: { ok: true, key, value: nextVal } };
+      return {
+        status: 200,
+        body:
+          key === 'telegram_enabled'
+            ? { ok: true, key, value: nextVal, telegram: this.collectTelegramState() }
+            : { ok: true, key, value: nextVal },
+      };
+    }
+
+    if (pathname === '/api/admin/settings/review-ratings') {
+      let nextRatings: number[] = [];
+      if (Array.isArray(body.ratings)) {
+        const clean = new Set(
+          body.ratings
+            .map((v) => Number(v))
+            .filter((n) => Number.isInteger(n) && n >= 1 && n <= 5),
+        );
+        nextRatings = [...clean].sort((a, b) => a - b);
+        this.ctx.storage.updateConfig((cfg) => {
+          cfg.playerok.notifications.review_ratings = nextRatings;
+        });
+      } else {
+        const rating = Number(body.rating);
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+          return {
+            status: 400,
+            body: { ok: false, error: 'Укажите оценку от 1 до 5 или массив оценок ratings' },
+          };
+        }
+        this.ctx.storage.updateConfig((cfg) => {
+          const current = new Set(cfg.playerok.notifications.review_ratings ?? [1, 2, 3, 4, 5]);
+          if (current.has(rating)) current.delete(rating);
+          else current.add(rating);
+          nextRatings = [...current].sort((a, b) => a - b);
+          cfg.playerok.notifications.review_ratings = nextRatings;
+        });
+      }
+      this.log.info(
+        `Web Admin: обновлены оценки отзывов для уведомлений -> [${nextRatings.join(', ')}]`,
+      );
+      audit?.record({
+        action: 'admin.settings.review_ratings',
+        actor: 'system',
+        title: `Фильтр отзывов: ${nextRatings.length > 0 ? nextRatings.map((r) => `${r}★`).join(', ') : 'выключен'}`,
+        details: { reviewRatings: nextRatings },
+      });
+      return { status: 200, body: { ok: true, reviewRatings: nextRatings } };
+    }
+
+    if (pathname === '/api/admin/telegram/test') {
+      const cfg = this.ctx.storage.getConfig();
+      const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+      const token = rawToken || cfg.telegram.api.token.trim();
+      const rawApiUrl =
+        typeof body.customApiUrl === 'string'
+          ? body.customApiUrl.trim()
+          : cfg.telegram.api.custom_api_url.trim();
+      const rawProxy =
+        typeof body.proxy === 'string' ? body.proxy.trim() : cfg.telegram.api.proxy.trim();
+
+      if (!token) {
+        return {
+          status: 400,
+          body: { ok: false, error: 'Укажите Bot Token от @BotFather или сохраните его заранее' },
+        };
+      }
+      if (!isTgTokenValid(token)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error: 'Некорректный формат Telegram Bot Token (<digits>:<35 символов>)',
+          },
+        };
+      }
+      if (rawProxy && !isTelegramProxyValid(rawProxy)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error: 'Некорректный формат прокси (ожидается ip:port, user:pass@ip:port или http(s)://...)',
+          },
+        };
+      }
+      const normalizedApiUrl = rawApiUrl ? normalizeCustomApiUrl(rawApiUrl) : '';
+      if (normalizedApiUrl && !isCustomApiUrlValid(normalizedApiUrl)) {
+        return {
+          status: 400,
+          body: { ok: false, error: 'Telegram API URL должен быть http(s)-адресом без пробелов' },
+        };
+      }
+      if (rawProxy) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            proxyDeferred: true,
+            message:
+              'Формат токена и прокси корректен. Запрос через прокси проверяется при сохранении и запуске бота.',
+          },
+        };
+      }
+
+      const base = normalizedApiUrl || 'https://api.telegram.org';
+      const started = performance.now();
+      try {
+        const resp = await fetch(`${base}/bot${token}/getMe`, {
+          signal: AbortSignal.timeout(8_000),
+        });
+        const json = (await resp.json()) as {
+          ok?: boolean;
+          description?: string;
+          result?: { id: number; username?: string; first_name?: string };
+        };
+        const latencyMs = Math.round(performance.now() - started);
+        if (json.ok && json.result) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              latencyMs,
+              message: `Бот подключён: @${json.result.username ?? json.result.id} (${latencyMs} мс)`,
+              bot: {
+                id: json.result.id,
+                username: json.result.username ?? '',
+                firstName: json.result.first_name ?? '',
+              },
+            },
+          };
+        }
+        return {
+          status: 502,
+          body: {
+            ok: false,
+            latencyMs,
+            error: json.description || `Telegram API вернул HTTP ${resp.status}`,
+          },
+        };
+      } catch (err) {
+        return {
+          status: 502,
+          body: {
+            ok: false,
+            error: `Не удалось подключиться к Telegram API: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        };
+      }
+    }
+
+    if (pathname === '/api/admin/telegram/save') {
+      const cfg = this.ctx.storage.getConfig();
+      const nextEnabled =
+        typeof body.enabled === 'boolean' ? body.enabled : cfg.telegram.enabled;
+      const tokenInput = typeof body.token === 'string' ? body.token.trim() : '';
+      const clearToken = body.clearToken === true;
+      const proxyInput = typeof body.proxy === 'string' ? body.proxy.trim() : '';
+      const clearProxy = body.clearProxy === true;
+      const hasCustomApiUrl = typeof body.customApiUrl === 'string';
+      const customApiUrlRaw = hasCustomApiUrl ? (body.customApiUrl as string).trim() : '';
+      const passwordInput = typeof body.password === 'string' ? body.password.trim() : '';
+      const clearPassword = body.clearPassword === true;
+      const hasChatId = typeof body.notificationChatId === 'string';
+      const chatIdRaw = hasChatId ? (body.notificationChatId as string).trim() : '';
+
+      if (nextEnabled !== cfg.telegram.enabled && envLockName('PKH_TELEGRAM_ENABLED')) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: 'Параметр «telegram.enabled» заблокирован переменной окружения PKH_TELEGRAM_ENABLED',
+          },
+        };
+      }
+      if ((tokenInput || clearToken) && envLockName('PKH_TELEGRAM_TOKEN')) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: 'Токен Telegram заблокирован переменной окружения PKH_TELEGRAM_TOKEN',
+          },
+        };
+      }
+      if ((proxyInput || clearProxy) && envLockName('PKH_TELEGRAM_PROXY')) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: 'Прокси Telegram заблокирован переменной окружения PKH_TELEGRAM_PROXY',
+          },
+        };
+      }
+      if (
+        hasCustomApiUrl &&
+        customApiUrlRaw !== cfg.telegram.api.custom_api_url &&
+        envLockName('PKH_TELEGRAM_API_URL')
+      ) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: 'Custom Telegram API URL заблокирован переменной окружения PKH_TELEGRAM_API_URL',
+          },
+        };
+      }
+
+      if (tokenInput && !isTgTokenValid(tokenInput)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error: 'Некорректный формат Telegram Bot Token (<digits>:<35 символов>)',
+          },
+        };
+      }
+      if (proxyInput && !isTelegramProxyValid(proxyInput)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error: 'Некорректный формат прокси Telegram (ip:port, user:pass@ip:port или http(s)://...)',
+          },
+        };
+      }
+      const normalizedApiUrl = customApiUrlRaw ? normalizeCustomApiUrl(customApiUrlRaw) : '';
+      if (normalizedApiUrl && !isCustomApiUrlValid(normalizedApiUrl)) {
+        return {
+          status: 400,
+          body: { ok: false, error: 'Telegram API URL должен быть http(s)-адресом без пробелов' },
+        };
+      }
+      if (chatIdRaw && !CHAT_ID_PATTERN.test(chatIdRaw)) {
+        return {
+          status: 400,
+          body: { ok: false, error: 'chat_id ожидается числовым (-100…) либо @username канала' },
+        };
+      }
+
+      this.ctx.storage.updateConfig((next) => {
+        next.telegram.enabled = nextEnabled;
+        if (clearToken) next.telegram.api.token = '';
+        else if (tokenInput) next.telegram.api.token = tokenInput;
+
+        if (clearProxy) next.telegram.api.proxy = '';
+        else if (proxyInput) next.telegram.api.proxy = proxyInput;
+
+        if (hasCustomApiUrl) next.telegram.api.custom_api_url = normalizedApiUrl;
+
+        if (clearPassword) next.telegram.bot.password = '';
+        else if (passwordInput) next.telegram.bot.password = passwordInput;
+
+        if (hasChatId) next.playerok.notifications.chat_id = chatIdRaw;
+      });
+
+      await this.ctx.parallel('telegram/reconfigure');
+      const telegram = this.collectTelegramState();
+      this.log.info(
+        `Web Admin: обновлены настройки Telegram (enabled=${String(telegram.enabled)}, hasToken=${String(telegram.hasToken)})`,
+      );
+      audit?.record({
+        action: 'admin.telegram.update',
+        actor: 'system',
+        outcome: telegram.lastError ? 'failed' : 'ok',
+        title: `Настройки Telegram: ${telegram.enabled ? 'вкл' : 'выкл'}`,
+        details: {
+          enabled: telegram.enabled,
+          hasToken: telegram.hasToken,
+          hasProxy: telegram.hasProxy,
+          customApiUrl: telegram.customApiUrl,
+          notificationChatId: telegram.notificationChatId,
+          botRunning: telegram.botRunning,
+          botUsername: telegram.botUsername,
+        },
+      });
+      return {
+        status: 200,
+        body: { ok: true, telegram },
+      };
+    }
+
+    if (pathname === '/api/admin/telegram/revoke-user') {
+      const userId = Number(body.userId);
+      if (!Number.isSafeInteger(userId) || userId <= 0) {
+        return { status: 400, body: { ok: false, error: 'Укажите корректный числовой Telegram ID' } };
+      }
+      const access = this.ctx.get('access', false);
+      let removed = false;
+      if (access) {
+        removed = access.removeSignedUser(userId);
+      } else {
+        this.ctx.storage.updateConfig((cfg) => {
+          const idx = cfg.telegram.bot.signed_users.indexOf(userId);
+          if (idx !== -1) {
+            cfg.telegram.bot.signed_users.splice(idx, 1);
+            removed = true;
+          }
+        });
+      }
+      if (!removed) {
+        return { status: 404, body: { ok: false, error: `Пользователь ${userId} не найден в списке` } };
+      }
+      audit?.record({
+        action: 'admin.telegram.revoke_user',
+        actor: 'system',
+        title: `Отвязан пользователь Telegram ${userId}`,
+        details: { userId },
+      });
+      return { status: 200, body: { ok: true, telegram: this.collectTelegramState() } };
     }
 
     if (pathname === '/api/admin/settings/patch') {
@@ -925,6 +1420,647 @@ export class WebAdminController {
         details: { key, enabled: validated.data.enabled, lines: validated.data.text.length },
       });
       return { status: 200, body: { ok: true, key, template: validated.data } };
+    }
+
+    if (pathname === '/api/admin/commands/save') {
+      const trigger = typeof body.trigger === 'string' ? body.trigger.trim() : '';
+      const previousTrigger =
+        typeof body.previousTrigger === 'string' ? body.previousTrigger.trim() : '';
+      if (!trigger || trigger.length > 64 || FORBIDDEN_KEYS.has(trigger)) {
+        return { status: 400, body: { ok: false, error: 'Укажите корректное имя команды (до 64 симв.)' } };
+      }
+      const lines = Array.isArray(body.text)
+        ? body.text.map((v) => String(v))
+        : typeof body.text === 'string'
+          ? body.text.split(/\r?\n/)
+          : [];
+      if (lines.length === 0 || lines.every((l) => l.trim().length === 0)) {
+        return { status: 400, body: { ok: false, error: 'Текст ответа команды не может быть пустым' } };
+      }
+      const candidate = { ...this.ctx.storage.getCustomCommands(), [trigger]: lines };
+      const parsed = CustomCommandsSchema.safeParse(candidate);
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: { ok: false, error: parsed.error.issues.map((i) => i.message).join('; ') },
+        };
+      }
+      let updated: CustomCommandsSettings = {};
+      await this.ctx.storage.runExclusive('custom_commands', () => {
+        updated = this.ctx.storage.update<CustomCommandsSettings>('custom_commands', (all) => {
+          if (
+            previousTrigger &&
+            previousTrigger !== trigger &&
+            !FORBIDDEN_KEYS.has(previousTrigger) &&
+            Object.hasOwn(all, previousTrigger)
+          ) {
+            delete all[previousTrigger];
+          }
+          all[trigger] = lines;
+        });
+      });
+      audit?.record({
+        action: 'admin.commands.save',
+        actor: 'system',
+        title: `Сохранена команда «${trigger}»`,
+        details: { trigger, lines: lines.length },
+      });
+      return { status: 200, body: { ok: true, trigger, customCommands: updated } };
+    }
+
+    if (pathname === '/api/admin/commands/delete') {
+      const trigger = typeof body.trigger === 'string' ? body.trigger.trim() : '';
+      if (!trigger || FORBIDDEN_KEYS.has(trigger)) {
+        return { status: 400, body: { ok: false, error: 'Укажите команду для удаления' } };
+      }
+      let deleted = false;
+      let updated: CustomCommandsSettings = {};
+      await this.ctx.storage.runExclusive('custom_commands', () => {
+        updated = this.ctx.storage.update<CustomCommandsSettings>('custom_commands', (all) => {
+          if (Object.hasOwn(all, trigger)) {
+            delete all[trigger];
+            deleted = true;
+          }
+        });
+      });
+      if (!deleted) {
+        return { status: 404, body: { ok: false, error: `Команда «${trigger}» не найдена` } };
+      }
+      audit?.record({
+        action: 'admin.commands.delete',
+        actor: 'system',
+        title: `Удалена команда «${trigger}»`,
+        details: { trigger },
+      });
+      return { status: 200, body: { ok: true, trigger, customCommands: updated } };
+    }
+
+    if (pathname === '/api/admin/fast-replies/add') {
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      const lines = Array.isArray(body.text)
+        ? body.text.map((v) => String(v))
+        : typeof body.text === 'string'
+          ? body.text.split(/\r?\n/)
+          : [];
+      if (!name || lines.length === 0 || lines.every((l) => l.trim().length === 0)) {
+        return { status: 400, body: { ok: false, error: 'Укажите название и текст быстрого ответа' } };
+      }
+      const parsed = FastReplySchema.safeParse({ name, text: lines });
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: { ok: false, error: parsed.error.issues.map((i) => i.message).join('; ') },
+        };
+      }
+      let updated: FastReply[] = [];
+      await this.ctx.storage.runExclusive('fast_replies', () => {
+        updated = this.ctx.storage.update<FastReply[]>('fast_replies', (list) => {
+          list.push(parsed.data);
+        });
+      });
+      audit?.record({
+        action: 'admin.fast_replies.add',
+        actor: 'system',
+        title: `Добавлен быстрый ответ «${parsed.data.name}»`,
+        details: { name: parsed.data.name, count: updated.length },
+      });
+      return { status: 200, body: { ok: true, fastReplies: updated } };
+    }
+
+    if (pathname === '/api/admin/fast-replies/update') {
+      const index = Number(body.index);
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      const lines = Array.isArray(body.text)
+        ? body.text.map((v) => String(v))
+        : typeof body.text === 'string'
+          ? body.text.split(/\r?\n/)
+          : [];
+      if (!Number.isInteger(index) || index < 0) {
+        return { status: 400, body: { ok: false, error: 'Некорректный индекс быстрого ответа' } };
+      }
+      if (!name || lines.length === 0 || lines.every((l) => l.trim().length === 0)) {
+        return { status: 400, body: { ok: false, error: 'Укажите название и текст быстрого ответа' } };
+      }
+      const parsed = FastReplySchema.safeParse({ name, text: lines });
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: { ok: false, error: parsed.error.issues.map((i) => i.message).join('; ') },
+        };
+      }
+      let found = false;
+      let updated: FastReply[] = [];
+      await this.ctx.storage.runExclusive('fast_replies', () => {
+        updated = this.ctx.storage.update<FastReply[]>('fast_replies', (list) => {
+          if (index < list.length) {
+            list[index] = parsed.data;
+            found = true;
+          }
+        });
+      });
+      if (!found) {
+        return { status: 404, body: { ok: false, error: 'Быстрый ответ не найден' } };
+      }
+      audit?.record({
+        action: 'admin.fast_replies.update',
+        actor: 'system',
+        title: `Обновлён быстрый ответ «${parsed.data.name}»`,
+        details: { index, name: parsed.data.name },
+      });
+      return { status: 200, body: { ok: true, fastReplies: updated } };
+    }
+
+    if (pathname === '/api/admin/fast-replies/delete') {
+      const index = Number(body.index);
+      if (!Number.isInteger(index) || index < 0) {
+        return { status: 400, body: { ok: false, error: 'Некорректный индекс быстрого ответа' } };
+      }
+      let deleted = false;
+      let updated: FastReply[] = [];
+      await this.ctx.storage.runExclusive('fast_replies', () => {
+        updated = this.ctx.storage.update<FastReply[]>('fast_replies', (list) => {
+          if (index < list.length) {
+            list.splice(index, 1);
+            deleted = true;
+          }
+        });
+      });
+      if (!deleted) {
+        return { status: 404, body: { ok: false, error: 'Быстрый ответ не найден' } };
+      }
+      audit?.record({
+        action: 'admin.fast_replies.delete',
+        actor: 'system',
+        title: `Удалён быстрый ответ #${index + 1}`,
+        details: { index },
+      });
+      return { status: 200, body: { ok: true, fastReplies: updated } };
+    }
+
+    if (pathname === '/api/admin/items/export') {
+      const playerok = this.ctx.playerok;
+      if (!playerok?.account) {
+        return { status: 400, body: { ok: false, error: 'Аккаунт PlayerOK не подключён' } };
+      }
+      const allowedStatuses = new Set<string>(Object.values(ItemStatuses));
+      const requested = Array.isArray(body.statuses)
+        ? body.statuses.filter((s): s is ItemStatuses => typeof s === 'string' && allowedStatuses.has(s))
+        : [ItemStatuses.APPROVED, ItemStatuses.EXPIRED, ItemStatuses.DRAFT];
+      const statuses = requested.length > 0 ? requested : [ItemStatuses.APPROVED, ItemStatuses.EXPIRED, ItemStatuses.DRAFT];
+
+      const seen = new Set<string>();
+      const items: MyItem[] = [];
+      for (const status of statuses) {
+        let cursor: string | null | undefined = null;
+        for (let page = 0; page < 20; page += 1) {
+          const batch = await playerok.transport.getMyItems({ statuses: [status], count: 24, afterCursor: cursor });
+          for (const it of batch.items) {
+            if (!it?.id || seen.has(it.id)) continue;
+            seen.add(it.id);
+            items.push(it);
+          }
+          if (!batch.pageInfo.hasNextPage || !batch.pageInfo.endCursor) break;
+          cursor = batch.pageInfo.endCursor;
+        }
+      }
+
+      const exported = [];
+      for (const item of items) {
+        let full = item;
+        try {
+          full = await playerok.getItem({ id: item.id });
+        } catch {
+          // keep list item when detail fails
+        }
+        exported.push({
+          id: full.id,
+          name: full.name,
+          price: full.price,
+          rawPrice: full.rawPrice ?? full.price,
+          description: full.description ?? '',
+          status: full.status ?? ItemStatuses.DRAFT,
+          category: full.category ?? null,
+          obtainingType: full.obtainingType ?? null,
+          attributes: full.attributes ?? {},
+          dataFields: full.dataFields ?? [],
+          attachments: full.attachments ?? [],
+        });
+      }
+
+      const username = playerok.account.username || 'account';
+      const bundle = {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        sourceAccount: { id: playerok.account.id, username },
+        count: exported.length,
+        items: exported,
+      };
+      audit?.record({
+        action: 'admin.items.export',
+        actor: 'system',
+        title: `Экспортировано товаров: ${exported.length}`,
+        details: { count: exported.length, statuses },
+      });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          filename: `playerok-items-${username.replace(/[^a-zA-Z0-9_-]+/g, '_')}-${Date.now()}.json`,
+          count: exported.length,
+          bundle,
+        },
+      };
+    }
+
+    if (pathname === '/api/admin/items/import') {
+      const playerok = this.ctx.playerok;
+      if (!playerok?.account) {
+        return { status: 400, body: { ok: false, error: 'Аккаунт PlayerOK не подключён' } };
+      }
+      const bundle = body.bundle as { version?: unknown; items?: unknown[] } | undefined;
+      if (!bundle || typeof bundle !== 'object' || bundle.version !== 1 || !Array.isArray(bundle.items)) {
+        return {
+          status: 400,
+          body: { ok: false, error: 'Некорректный формат файла: ожидается JSON экспорта (version: 1, items: [])' },
+        };
+      }
+
+      const skipDuplicates = body.skipDuplicates !== false;
+      const publish = body.publish === true;
+      const includeAttachments = body.includeAttachments !== false;
+
+      const existingKeys = new Set<string>();
+      if (skipDuplicates) {
+        for (const st of [ItemStatuses.APPROVED, ItemStatuses.EXPIRED, ItemStatuses.DRAFT]) {
+          try {
+            let cursor: string | null | undefined = null;
+            for (let page = 0; page < 15; page += 1) {
+              const batch = await playerok.transport.getMyItems({ statuses: [st], count: 24, afterCursor: cursor });
+              for (const it of batch.items) {
+                existingKeys.add(`${it.name.trim().toLowerCase()}::${it.category?.id ?? ''}`);
+              }
+              if (!batch.pageInfo.hasNextPage || !batch.pageInfo.endCursor) break;
+              cursor = batch.pageInfo.endCursor;
+            }
+          } catch {
+            // non-fatal
+          }
+        }
+      }
+
+      let imported = 0;
+      let published = 0;
+      let skipped = 0;
+      let failed = 0;
+      const errors: string[] = [];
+
+      for (const rawItem of bundle.items) {
+        const raw = rawItem as Record<string, unknown>;
+        const name = typeof raw?.name === 'string' ? raw.name.trim() : '';
+        const cat = raw?.category as { id?: string } | null | undefined;
+        const obt = raw?.obtainingType as { id?: string } | null | undefined;
+        const gameCategoryId = String(cat?.id || raw?.gameCategoryId || '').trim();
+        const obtainingTypeId = String(obt?.id || raw?.obtainingTypeId || '').trim();
+        const price = Number(raw?.rawPrice ?? raw?.price);
+
+        if (!name || !gameCategoryId || !obtainingTypeId || !Number.isFinite(price) || price <= 0) {
+          failed += 1;
+          errors.push(`${name || 'Без названия'}: отсутствуют обязательные поля (категория, способ выдачи или цена)`);
+          continue;
+        }
+
+        const dupKey = `${name.toLowerCase()}::${gameCategoryId}`;
+        if (skipDuplicates && existingKeys.has(dupKey)) {
+          skipped += 1;
+          continue;
+        }
+
+        try {
+          const attachments: BinaryUpload[] = [];
+          if (includeAttachments && Array.isArray(raw.attachments)) {
+            for (let i = 0; i < raw.attachments.length && i < 10; i += 1) {
+              const att = raw.attachments[i] as { url?: unknown; filename?: unknown; mime?: unknown };
+              if (!att || typeof att.url !== 'string' || !/^https?:\/\//i.test(att.url)) continue;
+              try {
+                const resp = await fetch(att.url, { signal: AbortSignal.timeout(10_000) });
+                if (!resp.ok) continue;
+                const buf = Buffer.from(await resp.arrayBuffer());
+                if (buf.byteLength === 0 || buf.byteLength > MAX_ITEM_IMAGE_BYTES) continue;
+                attachments.push({
+                  filename: typeof att.filename === 'string' && att.filename.trim() ? att.filename.trim() : `image-${i + 1}.jpg`,
+                  data: buf,
+                  contentType: typeof att.mime === 'string' && att.mime.trim() ? att.mime.trim() : resp.headers.get('content-type') || 'image/jpeg',
+                });
+              } catch {
+                // skip unreachable image
+              }
+            }
+          }
+
+          const rawFields = Array.isArray(raw.dataFields) ? raw.dataFields : [];
+          const dataFields: DataField[] = rawFields
+            .filter((f): f is Record<string, unknown> => Boolean(f && typeof (f as { id?: unknown }).id === 'string'))
+            .map((f) => ({
+              id: String(f.id),
+              label: typeof f.label === 'string' ? f.label : undefined,
+              type:
+                f.type === GameCategoryDataFieldTypes.OBTAINING_DATA
+                  ? GameCategoryDataFieldTypes.OBTAINING_DATA
+                  : GameCategoryDataFieldTypes.ITEM_DATA,
+              value: typeof f.value === 'string' ? f.value : String(f.value ?? ''),
+              hidden: typeof f.hidden === 'boolean' ? f.hidden : undefined,
+            }));
+
+          const created = await playerok.transport.createItem({
+            gameCategoryId,
+            obtainingTypeId,
+            name,
+            price,
+            description: typeof raw.description === 'string' ? raw.description : '',
+            options: raw.attributes && typeof raw.attributes === 'object' ? (raw.attributes as Record<string, unknown>) : {},
+            dataFields,
+            attachments,
+          });
+          imported += 1;
+          existingKeys.add(dupKey);
+
+          if (publish && created?.id) {
+            try {
+              const priorities = await playerok.transport.getItemPriorityStatuses(
+                created.id,
+                created.rawPrice || created.price,
+              );
+              const def = priorities.find((p) => p.type === 'DEFAULT') ?? priorities[0];
+              if (def?.id) {
+                await playerok.transport.publishItem(created.id, def.id);
+                published += 1;
+              }
+            } catch (pubErr) {
+              errors.push(`${name}: черновик создан, но публикация не удалась (${pubErr instanceof Error ? pubErr.message : String(pubErr)})`);
+            }
+          }
+        } catch (err) {
+          failed += 1;
+          errors.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      audit?.record({
+        action: 'admin.items.import',
+        actor: 'system',
+        outcome: failed > 0 && imported === 0 ? 'failed' : 'ok',
+        title: `Импорт товаров: создано ${imported}, пропущено ${skipped}, ошибок ${failed}`,
+        details: { total: bundle.items.length, imported, published, skipped, failed },
+      });
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          result: {
+            total: bundle.items.length,
+            imported,
+            published,
+            skipped,
+            failed,
+            errors: errors.slice(0, 20),
+          },
+        },
+      };
+    }
+
+    if (pathname === '/api/admin/chats/send') {
+      const playerok = this.ctx.get('playerok', false);
+      if (!playerok?.account) {
+        return { status: 400, body: { ok: false, error: 'Аккаунт PlayerOK не подключён' } };
+      }
+      const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : '';
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!chatId) {
+        return { status: 400, body: { ok: false, error: 'Выберите чат перед отправкой' } };
+      }
+      if (isAdminChatReadOnly(this.ctx, chatId)) {
+        return {
+          status: 400,
+          body: { ok: false, error: 'В этот системный канал уведомлений/новостей нельзя отправлять сообщения' },
+        };
+      }
+      if (!text && (!Array.isArray(body.images) || body.images.length === 0)) {
+        return { status: 400, body: { ok: false, error: 'Введите сообщение или прикрепите изображение' } };
+      }
+      if (text.length > 4000) {
+        return { status: 400, body: { ok: false, error: 'Сообщение слишком длинное (максимум 4000 символов)' } };
+      }
+
+      const images: BinaryUpload[] = [];
+      if (Array.isArray(body.images)) {
+        if (body.images.length > 4) {
+          return { status: 400, body: { ok: false, error: 'Максимум 4 изображения за одну отправку' } };
+        }
+        for (let i = 0; i < body.images.length; i += 1) {
+          const item = body.images[i] as { filename?: unknown; contentType?: unknown; base64?: unknown };
+          const b64 = typeof item?.base64 === 'string' ? item.base64.trim() : '';
+          const mime = typeof item?.contentType === 'string' ? item.contentType.trim().toLowerCase() : 'image/png';
+          if (!b64 || !ALLOWED_CHAT_IMAGE_MIME.has(mime)) {
+            return { status: 400, body: { ok: false, error: 'Поддерживаются только изображения PNG, JPEG, WebP или GIF' } };
+          }
+          const normalizedMime = mime === 'image/jpg' ? 'image/jpeg' : mime;
+          const cleanB64 = b64.includes(',') ? b64.split(',').pop() ?? '' : b64;
+          const buf = Buffer.from(cleanB64, 'base64');
+          if (buf.byteLength === 0 || buf.byteLength > MAX_ITEM_IMAGE_BYTES) {
+            return { status: 400, body: { ok: false, error: 'Размер каждого изображения должен быть до 5 МБ' } };
+          }
+          const rawName = typeof item?.filename === 'string' ? item.filename.trim() : '';
+          const safeName = rawName ? rawName.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 64) : `image-${i + 1}.png`;
+          images.push({ filename: safeName, data: buf, contentType: normalizedMime });
+        }
+      }
+
+      const excludeWatermark = body.excludeWatermark === true;
+      const keepUnread = this.ctx.storage.getConfig().playerok.keep_unread;
+      try {
+        const sent = await playerok.sendMessage(chatId, text || null, {
+          ...(images.length > 0 ? { images } : {}),
+          excludeWatermark,
+          markChatAsRead: !keepUnread,
+        });
+        notifyAdminChatSent(this.ctx, chatId, sent);
+        audit?.record({
+          action: 'admin.chats.send',
+          actor: 'system',
+          title: `Отправлено сообщение в чат ${chatId}`,
+          details: { chatId, length: text.length, images: images.length },
+        });
+        return { status: 200, body: { ok: true, message: sent } };
+      } catch (err) {
+        return {
+          status: 502,
+          body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+        };
+      }
+    }
+
+    if (pathname === '/api/admin/chats/deal-action') {
+      const playerok = this.ctx.get('playerok', false);
+      if (!playerok?.account) {
+        return { status: 400, body: { ok: false, error: 'Аккаунт PlayerOK не подключён' } };
+      }
+      const dealId = typeof body.dealId === 'string' ? body.dealId.trim() : '';
+      const action = typeof body.action === 'string' ? body.action.trim() : '';
+      const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : '';
+      if (!dealId || (action !== 'confirm' && action !== 'refund')) {
+        return { status: 400, body: { ok: false, error: 'Укажите dealId и action (confirm | refund)' } };
+      }
+      const nextStatus = action === 'confirm' ? ItemDealStatuses.SENT : ItemDealStatuses.ROLLED_BACK;
+      try {
+        const deal = await playerok.updateDeal(dealId, nextStatus);
+        invalidateAdminChatCache(this.ctx, chatId || deal.chatId);
+        audit?.record({
+          action: `admin.chats.deal_${action}`,
+          actor: 'system',
+          title:
+            action === 'confirm'
+              ? `Сделка ${dealId} отмечена отправленной из чата`
+              : `Оформлен возврат по сделке ${dealId} из чата`,
+          details: { dealId, status: deal.status },
+        });
+        return { status: 200, body: { ok: true, deal } };
+      } catch (err) {
+        return {
+          status: 502,
+          body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+        };
+      }
+    }
+
+    if (pathname === '/api/admin/chats/read') {
+      const playerok = this.ctx.get('playerok', false);
+      if (!playerok?.account) {
+        return { status: 400, body: { ok: false, error: 'Аккаунт PlayerOK не подключён' } };
+      }
+      const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : '';
+      if (!chatId) {
+        return { status: 400, body: { ok: false, error: 'Не указан chatId' } };
+      }
+      const keepUnread = this.ctx.storage.getConfig().playerok.keep_unread;
+      try {
+        if (!keepUnread) {
+          await playerok.markChatAsRead(chatId);
+        }
+        notifyAdminChatRead(this.ctx, chatId, true);
+        return { status: 200, body: { ok: true, chatId, keepUnread } };
+      } catch (err) {
+        return {
+          status: 502,
+          body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+        };
+      }
+    }
+
+    if (pathname === '/api/admin/chats/meta') {
+      const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : '';
+      if (!chatId) {
+        return { status: 400, body: { ok: false, error: 'Не указан chatId' } };
+      }
+
+      const updatedMap = this.ctx.storage.update<ChatAdminMetaMap>('chat_meta', (map) => {
+        const next = { ...(map[chatId] ?? {}) };
+        if (body.pinned === null) {
+          delete next.pinned;
+        } else if (typeof body.pinned === 'boolean') {
+          next.pinned = body.pinned;
+        }
+
+        if (body.color === 'auto') {
+          delete next.color;
+        } else if (body.color === null || body.color === '') {
+          next.color = null;
+        } else if (isValidChatColor(body.color)) {
+          next.color = body.color;
+        }
+
+        if (typeof body.note === 'string') {
+          const trimmedNote = body.note.trim().slice(0, 500);
+          if (trimmedNote) next.note = trimmedNote;
+          else delete next.note;
+        }
+
+        if (Array.isArray(body.tags)) {
+          const cleanTags = [...new Set(
+            body.tags
+              .map((t) => String(t ?? '').trim())
+              .filter((t) => t.length > 0 && t.length <= 32),
+          )].slice(0, 12);
+          if (cleanTags.length > 0) next.tags = cleanTags;
+          else delete next.tags;
+        }
+
+        next.updatedAt = new Date().toISOString();
+        if (
+          next.pinned === undefined &&
+          next.color === undefined &&
+          next.note === undefined &&
+          next.tags === undefined
+        ) {
+          delete map[chatId];
+        } else {
+          map[chatId] = next;
+        }
+      });
+
+      this.log.info(`Web Admin: обновлены метаданные чата ${chatId}`);
+      return { status: 200, body: { ok: true, chatId, meta: updatedMap[chatId] ?? null } };
+    }
+
+    if (pathname === '/api/admin/chats/action') {
+      const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : '';
+      const actionKey = typeof body.actionKey === 'string' ? body.actionKey.trim() : '';
+      if (!chatId || !actionKey) {
+        return { status: 400, body: { ok: false, error: 'Укажите chatId и actionKey' } };
+      }
+      const ext = this.ctx.get('extensions', false);
+      const action = ext?.findChatAction(actionKey);
+      if (!action) {
+        return { status: 404, body: { ok: false, error: `Действие плагина «${actionKey}» не найдено` } };
+      }
+      const playerok = this.ctx.get('playerok', false);
+      let chat = null;
+      try {
+        if (playerok?.account) {
+          chat = await playerok.getChat(chatId, true);
+        }
+      } catch {
+        // pass null chat if fetch fails
+      }
+      const other = chat && playerok
+        ? playerok.getChatOtherUser(chat)
+        : chat?.users[0] ?? null;
+      try {
+        const res = await action.execute({
+          chatId,
+          chat,
+          username: other?.username ?? null,
+          userId: other?.id ?? null,
+        });
+        const normalized =
+          typeof res === 'string'
+            ? { message: res, refresh: true }
+            : res && typeof res === 'object'
+              ? { refresh: res.refresh ?? true, ...res }
+              : { message: 'Действие выполнено', refresh: true };
+        audit?.record({
+          action: 'admin.chats.plugin_action',
+          actor: 'system',
+          title: `Действие плагина в чате: ${action.label}`,
+          details: { chatId, actionKey },
+        });
+        return { status: 200, body: { ok: true, ...normalized } };
+      } catch (err) {
+        return {
+          status: 500,
+          body: { ok: false, error: err instanceof Error ? err.message : String(err) },
+        };
+      }
     }
 
     return { status: 404, body: { ok: false, error: 'Неизвестный admin endpoint' } };

@@ -10,6 +10,7 @@ import {
   BotConfigSchema,
   BumpedItemsSchema,
   CachedOrdersSchema,
+  ChatAdminMetaMapSchema,
   CustomCommandsSchema,
   DataReplacementSchema,
   DEFAULT_CONFIG,
@@ -27,6 +28,7 @@ import {
   type BoundItem,
   type BumpedItems,
   type CachedOrders,
+  type ChatAdminMetaMap,
   type CustomCommandsSettings,
   type DataReplacementRule,
   type FastReply,
@@ -416,6 +418,14 @@ export class StorageService extends Service {
       defaultValue: () => ({ delivered_deals: {}, completed_deals: {} }),
       restoreMissing: true,
       exportable: false,
+    });
+    this.registerStore<ChatAdminMetaMap>({
+      name: 'chat_meta',
+      relativePath: 'bot_data/chat_meta.json',
+      schema: ChatAdminMetaMapSchema,
+      defaultValue: () => ({}),
+      restoreMissing: false,
+      exportable: true,
     });
   }
 

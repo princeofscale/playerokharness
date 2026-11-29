@@ -416,11 +416,12 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
   }
 
   public async getChats(count = 24, afterCursor?: string | null): Promise<PaginatedList<Chat>> {
+    const safeCount = Math.max(1, Math.min(24, Math.trunc(count || 24)));
     const data = this.guard(
       'userChats',
       chatsPayloadSchema,
       await this.persistedQuery<unknown>('userChats', {
-        pagination: { first: count, after: afterCursor ?? null },
+        pagination: { first: safeCount, after: afterCursor ?? null },
         filter: { userId: this.accountId, type: null, status: null },
         hasSupportAccess: false,
       }),
@@ -447,17 +448,33 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
   }
 
   public async getChatMessages(chatId: string, count = 24): Promise<ChatMessage[]> {
+    const page = await this.getChatMessagesPage(chatId, count, null);
+    return page.items;
+  }
+
+  public async getChatMessagesPage(
+    chatId: string,
+    count = 24,
+    afterCursor?: string | null,
+  ): Promise<PaginatedList<ChatMessage>> {
+    const safeCount = Math.max(1, Math.min(24, Math.trunc(count || 24)));
     const data = this.guard(
       'chatMessages',
       chatMessagesPayloadSchema,
       await this.persistedQuery<unknown>('chatMessages', {
-        pagination: { first: count, after: null },
+        pagination: { first: safeCount, after: afterCursor ?? null },
         filter: { chatId },
         hasSupportAccess: false,
         showForbiddenImage: true,
       }),
     );
-    return (data.chatMessages?.edges ?? []).map((e) => mapMessage(e.node));
+    return {
+      items: (data.chatMessages?.edges ?? []).map((e) => mapMessage(e.node)),
+      pageInfo: {
+        endCursor: data.chatMessages?.pageInfo?.endCursor ?? null,
+        hasNextPage: Boolean(data.chatMessages?.pageInfo?.hasNextPage),
+      },
+    };
   }
 
   public async markChatAsRead(chatId: string): Promise<void> {
@@ -757,14 +774,16 @@ export class GraphQLPlayerokTransport implements PlayerokTransport {
       }),
     );
     return {
-      items: (data.testimonials?.edges ?? []).map((e) => ({
-        id: String(e.node.id),
-        rating: Number(e.node.rating ?? 5),
-        text: e.node.text ?? null,
-        createdAt: String(e.node.createdAt ?? new Date().toISOString()),
-        status: (e.node.status ?? null) as ReviewStatuses | null,
-        creator: mapUser(e.node.creator),
-      })),
+      items: (data.testimonials?.edges ?? [])
+        .filter((e) => Boolean(e?.node))
+        .map((e) => ({
+          id: String(e.node.id),
+          rating: Number(e.node.rating ?? 5),
+          text: e.node.text ?? null,
+          createdAt: String(e.node.createdAt ?? new Date().toISOString()),
+          status: (e.node.status ?? null) as ReviewStatuses | null,
+          creator: mapUser(e.node.creator),
+        })),
       pageInfo: {
         endCursor: data.testimonials?.pageInfo?.endCursor ?? null,
         hasNextPage: Boolean(data.testimonials?.pageInfo?.hasNextPage),

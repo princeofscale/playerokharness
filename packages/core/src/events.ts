@@ -30,6 +30,7 @@ export interface PlayerokCoreEvents {
   'bot/module-enabled'(record: LoadedPluginRecord): void | Promise<void>;
   'bot/module-disabled'(record: LoadedPluginRecord): void | Promise<void>;
   'config/reloaded'(info: { changedFile: string; config: BotConfig }): void | Promise<void>;
+  'telegram/reconfigure'(): void | Promise<void>;
   'update/available'(release: GitHubRelease): void | Promise<void>;
 
   // PlayerOK events (1:1 with EventTypes)
@@ -61,6 +62,7 @@ export interface PlayerokCoreEvents {
   // Cross-plugin notifications & automation hooks
   'notify/log'(payload: NotificationPayload): void | Promise<void>;
   'notify/call-seller'(payload: SellerCallPayload): void | Promise<void>;
+  'chat/read'(chatId: string): void | Promise<void>;
   'item/restored'(info: {
     itemId: string;
     oldItemId?: string;

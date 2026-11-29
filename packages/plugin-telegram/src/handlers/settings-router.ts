@@ -22,6 +22,7 @@ import {
   renderDeliveryDetail,
   renderFastRepliesList,
   renderLogs,
+  renderMainMenu,
   renderMessageDetail,
   renderModulesList,
   renderNotificationsSettings,
@@ -247,6 +248,21 @@ export class TelegramSettingsRouter {
         await this.deps.showView(gctx, renderNotificationsSettings(cfg));
         return true;
       }
+      if (arg1 === 'notif_rating') {
+        const rating = Number(arg2);
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) return true;
+        const cfg = storage.updateConfig((c) => {
+          const current = new Set(c.playerok.notifications.review_ratings ?? [1, 2, 3, 4, 5]);
+          if (current.has(rating)) {
+            current.delete(rating);
+          } else {
+            current.add(rating);
+          }
+          c.playerok.notifications.review_ratings = [...current].sort((a, b) => a - b);
+        });
+        await this.deps.showView(gctx, renderNotificationsSettings(cfg));
+        return true;
+      }
       if (arg1 === 'restore') {
         const cfg = storage.updateConfig((c) => {
           const r = c.playerok.auto_restore_items;
@@ -293,6 +309,22 @@ export class TelegramSettingsRouter {
           }
         });
         await this.deps.showView(gctx, renderWithdrawalSettings(cfg));
+        return true;
+      }
+      if (arg1 === 'main' && arg2 === 'watermark') {
+        const cfg = storage.updateConfig((c) => {
+          c.playerok.watermark.enabled = !c.playerok.watermark.enabled;
+        });
+        const playerok = this.deps.getPlayerok();
+        await this.deps.showView(
+          gctx,
+          renderMainMenu(
+            Boolean(playerok?.isDryRun),
+            playerok?.setupProblem ?? null,
+            this.deps.ctx.get('extensions', false)?.listTelegramActions() ?? [],
+            cfg.playerok.watermark.enabled,
+          ),
+        );
         return true;
       }
       if (arg1 === 'other') {
@@ -489,8 +521,16 @@ export class TelegramSettingsRouter {
           await gctx.answerCallbackQuery({ text: STALE_CALLBACK_TEXT, show_alert: true }).catch(() => {});
           return true;
         }
-        const reply = await action.execute();
-        await gctx.answerCallbackQuery({ text: reply.slice(0, 180), show_alert: true }).catch(() => {});
+        const reply = await action.execute({
+          chatId: gctx.chat?.id,
+          userId,
+          reply: async (msg: string) => {
+            await gctx.reply(msg, { parse_mode: 'HTML' });
+          },
+        });
+        await gctx.answerCallbackQuery({
+          ...(reply ? { text: reply.slice(0, 180), show_alert: true } : {}),
+        }).catch(() => {});
         return true;
       }
       return false;

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import type { Fiber } from 'cordis';
 import {
   AccessService,
   AuditService,
@@ -157,19 +158,11 @@ export async function createApplication(options: AppOptions = {}): Promise<Playe
     }
   }
 
-  const telegramEnabled = options.enableTelegram ?? ctx.storage.getConfig().telegram.enabled;
-  if (telegramEnabled) {
-    await ctx.use(TelegramService, {
-      token: options.telegramToken,
-    });
-  } else {
-    ctx.logger('pkh').info('Telegram-бот отключён в настройках (режим управления без Telegram)');
-  }
-
   let started = false;
   let stopped = false;
   let playerokLaunched = false;
   let disposeRecheck: (() => Promise<void>) | null = null;
+  let telegramFiber: Fiber | null = null;
 
   const stopRecheckTimer = () => {
     if (disposeRecheck) {
@@ -208,16 +201,51 @@ export async function createApplication(options: AppOptions = {}): Promise<Playe
       log.info(
         `PlayerOK Harness готов к работе (аккаунт: ${account.username}, режим: ${ctx.playerok.isDryRun ? 'DRY-RUN' : ctx.playerok.transport.kind})`,
       );
-      if (options.enableTelegram !== false && ctx.telegram?.bot) {
-        await ctx.telegram.sendBootReport();
+      const tg = ctx.get('telegram', false);
+      if (options.enableTelegram !== false && tg?.bot) {
+        await tg.sendBootReport();
       }
     }
 
     return null;
   };
 
-  if (options.enableTelegram !== false && ctx.telegram) {
-    ctx.telegram.setSetupLauncher(launchPlayerok);
+  const syncTelegramService = async (startIfRunning: boolean): Promise<void> => {
+    if (options.enableTelegram === false) return;
+    if (telegramFiber) {
+      await telegramFiber.dispose();
+      telegramFiber = null;
+    }
+    const telegramEnabled = options.enableTelegram ?? ctx.storage.getConfig().telegram.enabled;
+    if (!telegramEnabled) {
+      ctx.logger('pkh').info('Telegram-бот отключён в настройках (режим управления без Telegram)');
+      return;
+    }
+    const fiber = ctx.use(TelegramService, {
+      token: options.telegramToken,
+    });
+    await fiber;
+    telegramFiber = fiber;
+    const tg = ctx.get('telegram', false);
+    if (tg) {
+      tg.setSetupLauncher(launchPlayerok);
+      if (startIfRunning && tg.bot) {
+        try {
+          await tg.start();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          tg.lastError = msg;
+          ctx.logger('pkh').error(`Не удалось запустить Telegram-бота: ${msg}`);
+        }
+      }
+    }
+  };
+
+  await syncTelegramService(false);
+  if (options.enableTelegram !== false) {
+    ctx.on('telegram/reconfigure', async () => {
+      await syncTelegramService(started);
+    });
   }
 
   return {

@@ -115,6 +115,7 @@ export const BotConfigSchema = z.object({
       value: z.string().default('©️ PlayerOK Harness'),
     }).default({ enabled: true, value: '©️ PlayerOK Harness' }),
     read_chat: z.boolean().default(true),
+    keep_unread: z.boolean().default(false),
     auto_restore_items: z.object({
       sold: z.boolean().default(true),
       expired: z.boolean().default(false),
@@ -202,6 +203,7 @@ export const BotConfigSchema = z.object({
     notifications: z.object({
       enabled: z.boolean().default(true),
       chat_id: z.union([z.string(), z.number()]).default(''),
+      review_ratings: z.array(z.number().int().min(1).max(5)).default([1, 2, 3, 4, 5]),
       events: z.object({
         new_user_message: z.boolean().default(true),
         new_system_message: z.boolean().default(true),
@@ -226,6 +228,7 @@ export const BotConfigSchema = z.object({
     }).default({
       enabled: true,
       chat_id: '',
+      review_ratings: [1, 2, 3, 4, 5],
       events: {
         new_user_message: true,
         new_system_message: true,
@@ -378,6 +381,7 @@ export const CachedOrderSchema = z.object({
   date: z.string(),
   item_id: z.string(),
   item_name: z.string(),
+  username: z.string().optional(),
 });
 export type CachedOrder = z.infer<typeof CachedOrderSchema>;
 
@@ -424,6 +428,33 @@ export const IdempotencyStoreSchema = z.object({
 });
 export type IdempotencyStore = z.infer<typeof IdempotencyStoreSchema>;
 
+export const CHAT_COLOR_VALUES = [
+  'red',
+  'orange',
+  'amber',
+  'green',
+  'teal',
+  'blue',
+  'purple',
+  'pink',
+  'gray',
+] as const;
+export type ChatColorKey = (typeof CHAT_COLOR_VALUES)[number];
+
+export const ChatAdminMetaEntrySchema = z.object({
+  pinned: z.boolean().optional(),
+  color: z.enum(CHAT_COLOR_VALUES).nullable().optional(),
+  note: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  readUntilMsgId: z.string().optional(),
+  readUntilAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+export type ChatAdminMetaEntry = z.infer<typeof ChatAdminMetaEntrySchema>;
+
+export const ChatAdminMetaMapSchema = z.record(z.string(), ChatAdminMetaEntrySchema).default({});
+export type ChatAdminMetaMap = z.infer<typeof ChatAdminMetaMapSchema>;
+
 export const DEFAULT_CONFIG: BotConfig = {
   playerok: {
     api: {
@@ -437,6 +468,7 @@ export const DEFAULT_CONFIG: BotConfig = {
       value: '©️ PlayerOK Harness',
     },
     read_chat: true,
+    keep_unread: false,
     auto_restore_items: {
       sold: true,
       expired: false,
@@ -484,6 +516,7 @@ export const DEFAULT_CONFIG: BotConfig = {
     notifications: {
       enabled: true,
       chat_id: '',
+      review_ratings: [1, 2, 3, 4, 5],
       events: {
         new_user_message: true,
         new_system_message: true,

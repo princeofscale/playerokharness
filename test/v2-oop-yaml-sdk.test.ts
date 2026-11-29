@@ -457,7 +457,7 @@ describe('OOP BasePlugin SDK & ExtensionRegistryService', () => {
 
     // 4. Disabling plugin automatically cleans up ALL extensions via Cordis ctx.effect
     await ctx.plugins.disable('demo_oop');
-    expect(ctx.extensions.getSummary()).toEqual({
+    expect(ctx.extensions.getSummary()).toMatchObject({
       chatCommands: 0,
       dealHooks: 0,
       webWidgets: 0,

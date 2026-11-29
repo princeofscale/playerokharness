@@ -5,6 +5,7 @@ import {
   type AccountInfo,
   type CachedOrder,
   type Context,
+  type WebExtensionPageView,
   VERSION,
 } from '@pkh/core';
 import type { PlayerokService } from '@pkh/adapter';
@@ -23,6 +24,7 @@ import {
   readAudit,
 } from './audit.js';
 import { type MetricsView, type RetryQueueMetricsView } from './metrics.js';
+import type { WebNavItemView } from './ui-theme.js';
 import type {
   AccountView,
   BootErrorView,
@@ -34,7 +36,6 @@ import type {
   QueueTaskView,
 } from './render.js';
 
-const MAX_DEAL_ROWS = 100;
 const MAX_QUEUE_ROWS = 100;
 const MAX_LOG_LINES = 200;
 const ACCOUNT_CACHE_MS = 5_000;
@@ -89,6 +90,7 @@ function toDealView(order: CachedOrder): DealView {
     id: order.id,
     itemId: order.item_id,
     itemName: order.item_name,
+    username: order.username ?? null,
     price: order.price,
     status,
     date: order.date,
@@ -262,21 +264,54 @@ export class DashboardDataCollector {
     }
   }
 
-  public collectAnalytics(): AnalyticsView {
+  public listNavItems(): WebNavItemView[] {
+    const ext = this.ctx.get('extensions', false);
+    if (!ext) return [];
+    try {
+      return ext.listWebNavItems().map((item) => ({
+        pluginId: item.pluginId,
+        id: item.id,
+        label: item.label,
+        href: item.href ?? `/ext/${encodeURIComponent(item.pluginId)}/${encodeURIComponent(item.id)}`,
+        icon: item.icon,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  public async resolveExtensionPage(
+    pluginId: string,
+    id: string,
+  ): Promise<WebExtensionPageView | null> {
+    const ext = this.ctx.get('extensions', false);
+    const item = ext?.findWebNavItem(pluginId, id);
+    if (!item?.renderPage) return null;
+    try {
+      return await item.renderPage();
+    } catch (error) {
+      this.log.warn(`Не удалось отрендерить страницу плагина «${pluginId}:${id}»: ${describeError(error)}`);
+      return null;
+    }
+  }
+
+  public collectAnalytics(periodDays = 14): AnalyticsView {
+    const safeDays = [7, 14, 30, 90].includes(periodDays) ? periodDays : 14;
     let cached: Record<string, CachedOrder> = {};
     try {
       cached = this.ctx.storage.getCachedOrders();
     } catch (error) {
       this.log.warn(`Не удалось прочитать кэш сделок для аналитики: ${describeError(error)}`);
     }
-    const base = computeAnalytics(Object.values(cached), Date.now());
+    const base = computeAnalytics(Object.values(cached), Date.now(), safeDays);
     const svc = this.ctx.get('analytics' as keyof Context & string, false) as
       | AnalyticsServiceLike
       | undefined;
     if (!svc) return base;
 
     try {
-      const report = svc.getFinancialReport?.({ period: 'month' });
+      const ledgerPeriod = safeDays <= 7 ? 'week' : safeDays <= 30 ? 'month' : 'all';
+      const report = svc.getFinancialReport?.({ period: ledgerPeriod });
       const minorToRub = (v?: number) => Math.trunc(v ?? 0) / 100;
       const financial: AnalyticsFinancialBreakdown | null = report
         ? {
@@ -316,16 +351,67 @@ export class DashboardDataCollector {
     }
   }
 
-  public collectDeals(): { total: number; deals: DealView[] } {
+  public collectDeals(options: {
+    page?: number;
+    pageSize?: number;
+    q?: string;
+    status?: string;
+  } = {}): {
+    total: number;
+    totalFiltered: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+    query: string;
+    status: string;
+    deals: DealView[];
+  } {
+    const query = (options.q ?? '').trim();
+    const statusFilter = (options.status ?? '').trim().toUpperCase();
+    const pageSize = Math.max(5, Math.min(100, Math.trunc(options.pageSize ?? 100)));
     let cached: Record<string, CachedOrder>;
     try {
       cached = this.ctx.storage.getCachedOrders();
     } catch (error) {
       this.log.warn(`Не удалось прочитать кэш сделок: ${describeError(error)}`);
-      return { total: 0, deals: [] };
+      return {
+        total: 0,
+        totalFiltered: 0,
+        page: 1,
+        pageSize,
+        totalPages: 1,
+        query,
+        status: statusFilter,
+        deals: [],
+      };
     }
-    const deals = Object.values(cached).map(toDealView).sort(compareDealsNewestFirst);
-    return { total: deals.length, deals: deals.slice(0, MAX_DEAL_ROWS) };
+    const all = Object.values(cached).map(toDealView).sort(compareDealsNewestFirst);
+    const qLower = query.toLowerCase();
+    const filtered = all.filter((deal) => {
+      if (statusFilter && statusFilter !== 'ALL' && deal.status.toUpperCase() !== statusFilter) {
+        return false;
+      }
+      if (!qLower) return true;
+      return (
+        (deal.username ?? '').toLowerCase().includes(qLower) ||
+        deal.itemName.toLowerCase().includes(qLower) ||
+        deal.id.toLowerCase().includes(qLower)
+      );
+    });
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const requestedPage = Number.isFinite(options.page) ? Math.trunc(options.page!) : 1;
+    const page = Math.max(1, Math.min(totalPages, requestedPage));
+    const offset = (page - 1) * pageSize;
+    return {
+      total: all.length,
+      totalFiltered: filtered.length,
+      page,
+      pageSize,
+      totalPages,
+      query,
+      status: statusFilter,
+      deals: filtered.slice(offset, offset + pageSize),
+    };
   }
 
   public collectQueue(): { stats: QueueStatsView | null; tasks: QueueTaskView[] } {

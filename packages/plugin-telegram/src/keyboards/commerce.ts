@@ -1,5 +1,6 @@
 import { InlineKeyboard } from 'grammy';
 import {
+  ChatTypes,
   escapeHtml,
   ItemDealStatuses,
   ItemStatuses,
@@ -101,13 +102,25 @@ export function renderStats(
   return { text, keyboard: kb };
 }
 
+function resolveTgChatLabel(c: Chat, myId?: string, messages?: readonly ChatMessage[]): string {
+  if (c.type === ChatTypes.NOTIFICATIONS) return '📢 Уведомления PlayerOK';
+  const nonSelfUser =
+    c.users.find((u) => u.id && u.id !== myId) ??
+    messages?.slice().reverse().find((m) => m.user?.id && m.user.id !== myId)?.user ??
+    (c.lastMessage?.user?.id && c.lastMessage.user.id !== myId ? c.lastMessage.user : undefined);
+  if (c.type === ChatTypes.SUPPORT) {
+    return nonSelfUser?.username ? `🛡️ Поддержка · ${nonSelfUser.username}` : '🛡️ Поддержка PlayerOK';
+  }
+  return nonSelfUser?.username ?? 'Собеседник';
+}
+
 export function renderChatsList(chats: Chat[], myId?: string, page = 0): RenderedView {
   const { slice, page: safePage, totalPages } = paginate(chats, page);
   const kb = new InlineKeyboard();
   for (const c of slice) {
-    const other = c.users.find((u) => u.id !== myId) ?? c.users[0];
+    const label = resolveTgChatLabel(c, myId);
     const unread = c.unreadMessagesCounter ? ` (${c.unreadMessagesCounter})` : '';
-    kb.text(`💬 ${other?.username ?? c.id}${unread}`, fitCallback('chat:view', c.id)).row();
+    kb.text(`💬 ${label}${unread}`, fitCallback('chat:view', c.id)).row();
   }
   appendPager(kb, safePage, totalPages, 'chats:page');
   kb.text('⬅️ В меню', 'menu:main');
@@ -122,43 +135,66 @@ export function renderChatDetail(
   messages: ChatMessage[],
   fastReplies: FastReply[],
   myId?: string,
+  options: { isReadOnly?: boolean } = {},
 ): RenderedView {
-  const other = chat.users.find((u) => u.id !== myId) ?? chat.users[0];
-  const lines = messages.slice(-10).map((m) => {
-    const who = m.user.id === myId ? 'Вы' : m.user.username;
+  const sorted = [...messages].sort(
+    (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+  );
+  const titleLabel = resolveTgChatLabel(chat, myId, sorted);
+  const lines = sorted.slice(-15).map((m) => {
+    const who = m.user.id === myId ? 'Вы' : m.user.username || 'Система';
     const imgBadge = m.images?.length ? `[📷×${m.images.length}] ` : '';
     return `<b>${escapeHtml(who)}:</b> ${imgBadge}${escapeHtml(m.text ?? '')}`;
   });
-  const text = [
-    `<b>💬 Чат с ${escapeHtml(other?.username ?? chat.id)}</b>`,
-    '',
-    ...(lines.length ? lines : ['<i>Сообщений нет</i>']),
-  ].join('\n');
+  const isReadOnly = Boolean(options.isReadOnly || chat.type === ChatTypes.NOTIFICATIONS);
+  const headerLines = [`<b>💬 ${escapeHtml(titleLabel)}</b>`];
+  if (isReadOnly) {
+    headerLines.push('<i>ℹ️ Системный канал уведомлений — отправка сообщений отключена.</i>');
+  }
 
-  const kb = new InlineKeyboard()
-    .text('✏️ Написать / отправить фото', fitCallback('chat:reply', chat.id)).row();
-  fastReplies.slice(0, 4).forEach((fr, idx) => {
-    kb.text(`⚡ ${fr.name.slice(0, 18)}`, fitCallback('chat:fr', chat.id + ':' + idx)).row();
-  });
-  kb.text('🔄 Обновить', fitCallback('chat:view', chat.id)).text('⬅️ К чатам', 'chats:page:0');
+  let bodyLines = lines.length ? lines : ['<i>Сообщений нет</i>'];
+  while (bodyLines.length > 1 && [...headerLines, '', ...bodyLines].join('\n').length > 3800) {
+    bodyLines = bodyLines.slice(1);
+  }
+  const text = [...headerLines, '', ...bodyLines].join('\n');
+
+  const kb = new InlineKeyboard();
+  if (!isReadOnly) {
+    kb.text('✏️ Написать / отправить фото', fitCallback('chat:reply', chat.id)).row();
+    fastReplies.slice(0, 4).forEach((fr, idx) => {
+      kb.text(`⚡ ${fr.name.slice(0, 18)}`, fitCallback('chat:fr', chat.id + ':' + idx)).row();
+    });
+  }
+  kb.text('🔄 Обновить', fitCallback('chat:view', chat.id))
+    .text('✓ Прочитано', fitCallback('chat:read', chat.id))
+    .row()
+    .text('⬅️ К чатам', 'chats:page:0');
   return { text, keyboard: kb };
 }
 
-export function renderDealsList(deals: ItemDeal[], filter = 'ALL', page = 0): RenderedView {
+export function renderDealsList(deals: ItemDeal[], filter = 'ALL', page = 0, searchQuery = ''): RenderedView {
   const { slice, page: safePage, totalPages } = paginate(deals, page);
   const kb = new InlineKeyboard()
     .text(filter === 'ALL' ? '• Все •' : 'Все', 'deals:ALL:0')
     .text(filter === ItemDealStatuses.PAID ? '• PAID •' : 'PAID', `deals:${ItemDealStatuses.PAID}:0`)
     .text(filter === ItemDealStatuses.SENT ? '• SENT •' : 'SENT', `deals:${ItemDealStatuses.SENT}:0`)
     .text(filter === ItemDealStatuses.CONFIRMED ? '• OK •' : 'OK', `deals:${ItemDealStatuses.CONFIRMED}:0`)
-    .row();
+    .row()
+    .text('🔍 Поиск по нику', 'deals:search:0');
+  if (searchQuery) {
+    kb.text('❌ Сбросить поиск', 'deals:ALL:0');
+  }
+  kb.row();
 
   for (const d of slice) {
     kb.text(`📋 ${d.user.username} · ${d.item.price}₽ (${d.status})`, fitCallback('deal:view', d.id)).row();
   }
   appendPager(kb, safePage, totalPages, `deals:${filter}`);
   kb.text('⬅️ В меню', 'menu:main');
-  return { text: `<b>📋 Сделки [${filter}] (${deals.length})</b>`, keyboard: kb };
+  const title = searchQuery
+    ? `<b>📋 Сделки · поиск «${escapeHtml(searchQuery)}» (${deals.length})</b>`
+    : `<b>📋 Сделки [${filter}] (${deals.length})</b>`;
+  return { text: title, keyboard: kb };
 }
 
 export function renderDealDetail(deal: ItemDeal): RenderedView {
@@ -226,9 +262,11 @@ export function renderTransactionsList(txs: Transaction[], page = 0): RenderedVi
 
 export function renderReviewsList(reviews: Review[], ratingFilter = 0, page = 0): RenderedView {
   const { slice, page: safePage, totalPages } = paginate(reviews, page);
-  const lines = slice.map(
-    (r) => `• ${'⭐'.repeat(r.rating)} <b>${escapeHtml(r.creator.username)}</b>: ${escapeHtml(r.text || 'без текста')}`,
-  );
+  const lines = slice.map((r) => {
+    const stars = '⭐'.repeat(Math.max(1, Math.min(5, Math.round(r.rating || 5))));
+    const snippet = (r.text || 'без текста').slice(0, 200);
+    return `• ${stars} <b>${escapeHtml(r.creator?.username || 'Покупатель')}</b>: ${escapeHtml(snippet)}`;
+  });
   const kb = new InlineKeyboard()
     .text(ratingFilter === 0 ? '• Все •' : 'Все', 'reviews:0:0')
     .text(ratingFilter === 5 ? '• 5⭐ •' : '5⭐', 'reviews:5:0')

@@ -447,7 +447,7 @@ export class PlayerokService extends Service {
       finalText += `\n${cfg.watermark.value}`;
     }
 
-    const markChatAsRead = options.markChatAsRead ?? cfg.read_chat;
+    const markChatAsRead = options.markChatAsRead ?? (cfg.keep_unread ? false : cfg.read_chat);
     // createChatMessage is NOT idempotent: a timeout after the server accepted the
     // message would re-send the goods key to the buyer. Retries are opt-in and belong
     // to the persistent retry queue, which knows the deal/rule it is retrying.
@@ -534,6 +534,18 @@ export class PlayerokService extends Service {
 
   public getChatMessages(chatId: string, count = 24): Promise<ChatMessage[]> {
     return this.transport.getChatMessages(chatId, count);
+  }
+
+  public async getChatMessagesPage(
+    chatId: string,
+    count = 24,
+    afterCursor?: string | null,
+  ): Promise<PaginatedList<ChatMessage>> {
+    if (this.transport.getChatMessagesPage) {
+      return this.transport.getChatMessagesPage(chatId, count, afterCursor);
+    }
+    const items = await this.transport.getChatMessages(chatId, count);
+    return { items, pageInfo: { hasNextPage: false, endCursor: null } };
   }
 
   public markChatAsRead(chatId: string): Promise<void> {

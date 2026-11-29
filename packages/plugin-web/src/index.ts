@@ -1,11 +1,13 @@
 import type { Context } from '@pkh/core';
 import { type WebDashboardConfig, WebDashboardService } from './service.js';
 
+export * from './admin-chats.js';
 export * from './admin-controller.js';
 export * from './admin-render.js';
 export * from './analytics.js';
 export * from './audit.js';
 export * from './auth.js';
+export * from './chats-render.js';
 export * from './collectors.js';
 export * from './metrics.js';
 export * from './render.js';

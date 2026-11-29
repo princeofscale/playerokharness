@@ -107,4 +107,46 @@ describe('createApplication web dashboard wiring', () => {
     expect(app.ctx.get('webDashboard', false)?.address ?? null).toBeNull();
     await app.stop();
   });
+
+  it('reconfigures TelegramService live when enabled/disabled from Web Admin Panel', async () => {
+    const dir = makeTempDir();
+    fs.writeFileSync(path.join(dir, 'settings.yaml'), 'telegram:\n  enabled: false\n', 'utf8');
+
+    const app = await createApplication({
+      dataDir: dir,
+      dryRun: true,
+      transport: new MockPlayerokTransport(),
+      enableTimers: false,
+      enableInstanceLock: false,
+      silentConsole: true,
+      enableWeb: true,
+      webPort: 0,
+      webToken: 'tg-reconf-token',
+    });
+
+    const dashboard = app.ctx.get('webDashboard', false)!;
+    const base = dashboard.url!;
+    const csrf = dashboard.csrfToken;
+    expect(app.ctx.get('telegram', false)).toBeUndefined();
+
+    // Enable Telegram without token -> mounts TelegramService in inactive mode (bot=null)
+    const enableRes = await fetch(`${base}/api/admin/telegram/save?token=tg-reconf-token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-pkh-csrf': csrf },
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(enableRes.status).toBe(200);
+    expect(app.ctx.get('telegram', false)).toBeDefined();
+
+    // Disable Telegram -> disposes TelegramService cleanly
+    const disableRes = await fetch(`${base}/api/admin/telegram/save?token=tg-reconf-token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-pkh-csrf': csrf },
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disableRes.status).toBe(200);
+    expect(app.ctx.get('telegram', false)).toBeUndefined();
+
+    await app.stop();
+  });
 });
