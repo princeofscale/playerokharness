@@ -1,3 +1,3 @@
 # Единственная внешняя зависимость sidecar: TLS/HTTP2-отпечаток браузера.
 # 0.13.x проверен замером: chrome124/safari проходят DDoS-Guard PlayerOK.
-curl_cffi>=0.13.0,<0.14
+curl_cffi>=0.17.0,<0.18
